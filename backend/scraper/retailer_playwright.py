@@ -197,7 +197,7 @@ async def playwright_best_product_image(page, base_url):
         if any(word in combined for word in ["product", "pdp", "model", "zoom", "main"]):
             score += 500000
 
-        if any(word in url.lower() for word in ["assets", "medias", "myntra", "ajio", "amazon", "tatacliq"]):
+        if any(word in url.lower() for word in ["assets", "medias", "myntra", "amazon", "tatacliq"]):
             score += 200000
 
         if 0 <= float(image.get("y") or 0) <= 1200:

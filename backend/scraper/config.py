@@ -5,7 +5,6 @@ RETAILER_TIMEOUT_MS = 45000
 FILTERS = {
     "amazon": ["amazon.in"],
     "myntra": ["myntra.com"],
-    "ajio": ["ajio.com"],
     "tatacliq": ["tatacliq.com"],
 }
 
@@ -47,28 +46,6 @@ PLATFORM_RULES = {
         "image_selectors": [
             ".image-grid-image",
             ".pdp-image img",
-            "img",
-        ],
-    },
-    "ajio": {
-        "price_selectors": [
-            "div.prod-sp",
-            ".prod-sp",
-            ".prod-price-section .prod-sp",
-            ".price",
-            "[class*='price']",
-            "[class*='Price']",
-        ],
-        "title_selectors": [
-            "h1.prod-name",
-            "h1.prod-title",
-            ".prod-name",
-            "h1",
-        ],
-        "image_selectors": [
-            ".rilrtl-lazy-img",
-            ".prod-image img",
-            ".img-alignment img",
             "img",
         ],
     },

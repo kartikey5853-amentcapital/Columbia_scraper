@@ -8,8 +8,8 @@ Install:
     playwright install chromium
 
 Run:
-    python tata_scraper.py --limit 50
-    python tata_scraper.py --limit 50 --headless
+    python tata_scraper.py --limit 2900
+    python tata_scraper.py --limit 2900 --headless
     python tata_scraper.py --url "https://www.tatacliq.com/search/?q=..." --output products.json
 """
 
@@ -34,7 +34,7 @@ DEFAULT_SEARCH_URL = (
     "%3Abrand%3AMBH11B13628%3Abrand%3AMBH13B13628%3Abrand%3AMBH16B13628"
 )
 
-DEFAULT_LIMIT = 100
+DEFAULT_LIMIT = 2900
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "columbia_data"
 LOG_DIR = BASE_DIR / "logs"
@@ -791,13 +791,13 @@ async def main() -> None:
         use_indexer=not args.no_indexer,
     )
 
-    print(f"\n✅ {len(products)} products → '{args.output}'")
+    print(f"\n[OK] {len(products)} products -> '{args.output}'")
 
     if products:
         print("\nSample:")
         print(json.dumps(products[0], ensure_ascii=False, indent=4))
     else:
-        print("\n⚠ 0 products scraped.")
+        print("\n[WARN] 0 products scraped.")
         print("  Open tatacliq_debug.png/html to check for CAPTCHA, blocked page, or changed markup.")
         print("  Try visible mode first: python tata_scraper.py --limit 50")
 

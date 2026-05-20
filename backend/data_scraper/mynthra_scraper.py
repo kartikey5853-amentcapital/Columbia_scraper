@@ -8,12 +8,13 @@ Install:
     playwright install chromium
 
 Run:
-    python myntra_scraper.py --limit 50
-    python myntra_scraper.py --limit 50 --headless
+    python myntra_scraper.py --limit 2900
+    python myntra_scraper.py --limit 2900 --headless
 """
 
 import argparse
 import asyncio
+import contextlib
 import json
 import re
 import logging
@@ -24,11 +25,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import (
+    Error as PlaywrightError,
+    TimeoutError as PlaywrightTimeoutError,
+    async_playwright,
+)
 
 
 DEFAULT_SEARCH_URL = "https://www.myntra.com/columbia?rawQuery=columbia"
-DEFAULT_LIMIT = 100
+DEFAULT_LIMIT = 2900
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "columbia_data"
 LOG_DIR = BASE_DIR / "logs"
@@ -53,6 +58,12 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("myntra")
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 
 def now_iso() -> str:
@@ -101,7 +112,34 @@ def first_value(obj: dict, keys: list[str]) -> Any:
 
 
 def product_key(product: dict) -> str | None:
-    return product.get("product_id") or product.get("url") or product.get("name")
+    product_id = clean_text(product.get("product_id"))
+    if product_id and product_id.lower() not in {"none", "null", "undefined"}:
+        return f"id:{product_id}"
+
+    url = clean_text(product.get("url"))
+    if url:
+        url = re.sub(r"[?#].*$", "", url).rstrip("/").lower()
+        return f"url:{url}"
+
+    name = clean_text(product.get("name"))
+    if name:
+        return f"name:{name.lower()}"
+
+    return None
+
+
+def is_real_product(product: dict) -> bool:
+    if not is_columbia_text(product.get("brand"), product.get("name")):
+        return False
+
+    url = clean_text(product.get("url"))
+    image_url = clean_text(product.get("image_url"))
+    product_id = clean_text(product.get("product_id")) or extract_product_id(url)
+
+    if not product_id or not url or not image_url:
+        return False
+
+    return "/buy" in url.lower()
 
 
 def load_existing_products(output_path: Path) -> list[dict]:
@@ -115,7 +153,9 @@ def merge_products(existing: list[dict], incoming: list[dict]) -> list[dict]:
     combined = []
     seen = set()
 
-    for product in existing + incoming:
+    for product in incoming + existing:
+        if not is_real_product(product):
+            continue
         key = product_key(product)
         if not key or key in seen:
             continue
@@ -379,10 +419,10 @@ def dedupe_products(products: list[dict], limit: int) -> list[dict]:
     seen = set()
 
     for product in products:
-        if not is_columbia_text(product.get("brand"), product.get("name")):
+        if not is_real_product(product):
             continue
 
-        key = product.get("url") or product.get("product_id") or product.get("name")
+        key = product_key(product)
         if not key or key in seen:
             continue
 
@@ -431,30 +471,234 @@ async def count_product_links(page) -> int:
     )
 
 
-async def scroll_to_load(page, target: int) -> None:
-    previous = -1
-    stale_rounds = 0
+async def goto_with_retries(page, url: str, attempts: int = 3) -> None:
+    last_error: Exception | None = None
 
-    for _ in range(90):
-        count = await count_product_links(page)
-        print(f"  Product links in DOM: {count}", end="\r", flush=True)
+    for attempt in range(1, attempts + 1):
+        try:
+            await page.goto(url, timeout=90_000, wait_until="domcontentloaded")
+            return
+        except PlaywrightError as exc:
+            last_error = exc
+            log.warning("Navigation attempt %d/%d failed: %s", attempt, attempts, exc)
+            if attempt == attempts:
+                break
+            await page.wait_for_timeout(3_000 * attempt)
 
-        if count >= target:
+    assert last_error is not None
+    raise last_error
+
+
+# ── REPLACED: scroll_to_load → paginate_to_load ─────────────────────────────
+
+async def _read_pagination_info(page) -> tuple[int, int]:
+    """
+    Read current page number and total pages from Myntra's pagination bar.
+    Uses JS to scan ALL text nodes so we are not selector-dependent.
+    Returns (current_page, total_pages). Falls back to (1, 999) if unreadable
+    so the loop just runs until Next button disappears.
+    """
+    try:
+        result = await page.evaluate(r"""
+        () => {
+            // Walk every visible text node looking for "Page X of Y"
+            const walker = document.createTreeWalker(
+                document.body, NodeFilter.SHOW_TEXT, null, false
+            );
+            const re = /[Pp]age\s+(\d+)\s+of\s+(\d+)/;
+            let node;
+            while ((node = walker.nextNode())) {
+                const m = re.exec(node.textContent);
+                if (m) return { current: parseInt(m[1]), total: parseInt(m[2]) };
+            }
+            // Fallback: look for the pagination container
+            const bar = document.querySelector(
+                '[class*="pagination"] [class*="Meta"], ' +
+                '[class*="pagination"] [class*="meta"], ' +
+                '[class*="Pagination"] span, ' +
+                '.pagination-paginationMeta'
+            );
+            if (bar) {
+                const m2 = re.exec(bar.innerText || '');
+                if (m2) return { current: parseInt(m2[1]), total: parseInt(m2[2]) };
+            }
+            return null;
+        }
+        """)
+        if result:
+            log.info("Pagination detected: page %d of %d", result["current"], result["total"])
+            return result["current"], result["total"]
+    except Exception as e:
+        log.debug("Could not read pagination info: %s", e)
+    return 1, 999   # unknown → run until Next disappears
+
+
+async def _click_next_page(page) -> bool:
+    """
+    Click Myntra's Next > button via JS evaluation so it works regardless
+    of class-name hashing.  Returns True on success, False if last page.
+    """
+    clicked = await page.evaluate(r"""
+    () => {
+        // Strategy 1: li.pagination-next > a
+        const li = document.querySelector(
+            'li.pagination-next, [class*="pagination-next"]'
+        );
+        if (li) {
+            if (li.classList.toString().includes('disable') ||
+                li.getAttribute('aria-disabled') === 'true') {
+                return 'disabled';
+            }
+            const a = li.querySelector('a') || li;
+            a.click();
+            return 'clicked';
+        }
+
+        // Strategy 2: any <a> or <button> whose visible text is "Next"
+        const all = [...document.querySelectorAll('a, button')];
+        for (const el of all) {
+            const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+            if (txt === 'next' || txt === 'next >') {
+                const cls = el.className || '';
+                if (cls.includes('disable')) return 'disabled';
+                el.click();
+                return 'clicked';
+            }
+        }
+
+        // Strategy 3: aria-label="Next page"
+        const aria = document.querySelector('[aria-label*="Next"], [aria-label*="next"]');
+        if (aria) {
+            aria.click();
+            return 'clicked';
+        }
+
+        return 'not_found';
+    }
+    """)
+
+    if clicked == "clicked":
+        log.info("Next button clicked via JS.")
+        return True
+    if clicked == "disabled":
+        log.info("Next button is disabled — last page reached.")
+        return False
+    log.info("Next button not found in DOM.")
+    return False
+
+
+async def _wait_for_cards(page, timeout_ms: int = 20_000) -> bool:
+    """
+    Wait until real product cards exist in the DOM.
+    Returns True as soon as any selector matches, False on timeout.
+    """
+    selectors = [
+        "li.product-base",
+        "ul.results-base > li",
+        "div.product-base",
+        "a[href*='/buy']",
+    ]
+    deadline = timeout_ms
+    step = 1_000
+    for _ in range(deadline // step):
+        for sel in selectors:
+            try:
+                count = await page.locator(sel).count()
+                if count >= 5:          # at least 5 cards = real grid
+                    log.info("Cards ready (%s, count=%d)", sel, count)
+                    return True
+            except Exception:
+                pass
+        await page.wait_for_timeout(step)
+    log.warning("Timed out waiting for product cards after %dms", timeout_ms)
+    return False
+
+
+async def _scroll_full_page(page) -> None:
+    """Scroll through the page slowly so lazy images render."""
+    for _ in range(10):
+        await page.evaluate("window.scrollBy(0, window.innerHeight * 0.75)")
+        await page.wait_for_timeout(400)
+    await page.evaluate("window.scrollTo(0, 0)")
+    await page.wait_for_timeout(500)
+
+
+async def paginate_to_load(
+    page,
+    target: int,
+    captured_api_products: list[dict],
+    output_path: Path,
+    checkpoint_size: int,
+    pending_since_save: int,
+) -> tuple[list[dict], list[dict], int]:
+    """
+    Drive Myntra pagination page-by-page via the Next button.
+    Does NOT rely on reading total-page count; stops when:
+      - Next button disappears/is disabled, or
+      - collected unique products >= target.
+    """
+    all_dom: list[dict] = []
+    all_json: list[dict] = []
+    page_num = 0
+    MAX_PAGES = 100       # hard safety cap (100 * 48 = 4800 products)
+
+    while page_num < MAX_PAGES:
+        page_num += 1
+        _, total_pages = await _read_pagination_info(page)
+        print(f"  [Page {page_num}] Waiting for cards ...", flush=True)
+
+        # Wait for the product grid to be populated
+        cards_ok = await _wait_for_cards(page, timeout_ms=25_000)
+        if not cards_ok:
+            log.warning("No cards on page %d — stopping.", page_num)
             break
 
-        if count > previous:
-            previous = count
-            stale_rounds = 0
-        else:
-            stale_rounds += 1
+        # Scroll so lazy images load
+        await _scroll_full_page(page)
 
-        if stale_rounds >= 8:
+        # Extract products from this page
+        dom_products  = await extract_products_from_dom(page)
+        json_products = await extract_products_from_page_json(page)
+
+        print(f"  [Page {page_num}] "
+              f"DOM={len(dom_products)}  JSON={len(json_products)}  "
+              f"API={len(captured_api_products)}  "
+              f"Total~{len(all_dom) + len(all_json) + len(captured_api_products)}")
+
+        all_dom.extend(dom_products)
+        all_json.extend(json_products)
+
+        # Save checkpoint after every page
+        combined = captured_api_products + all_dom + all_json
+        pending_since_save += len(dom_products) + len(json_products)
+        pending_since_save = checkpoint_save(
+            output_path, combined, pending_since_save, checkpoint_size
+        )
+
+        # Early-exit if target reached
+        if len(dedupe_products(combined, target)) >= target:
+            log.info("Target %d reached after page %d.", target, page_num)
             break
 
-        await page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.9, 750))")
-        await page.wait_for_timeout(1200)
+        # Try to go to the next page
+        clicked = await _click_next_page(page)
+        if not clicked:
+            log.info("Stopping after page %d (no Next button).", page_num)
+            break
 
-    print()
+        # Brief pause then wait for new cards to load
+        await page.wait_for_timeout(2_000)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=12_000)
+        except PlaywrightTimeoutError:
+            pass
+        await dismiss_overlays(page)
+
+    print(f"  Pagination complete. Pages scraped: {page_num}")
+    return all_dom, all_json, pending_since_save
+
+
+# ── END REPLACEMENT ───────────────────────────────────────────────────────────
 
 
 async def extract_products_from_dom(page) -> list[dict]:
@@ -668,6 +912,7 @@ async def scrape(
     checkpoint_size: int,
     use_indexer: bool,
 ) -> list[dict]:
+    # ── signature unchanged — all callers / other files are unaffected ─────────
     captured_api_products: list[dict] = []
     pending_since_save = 0
     output_path = Path(output)
@@ -710,6 +955,7 @@ async def scrape(
         )
 
         page = await context.new_page()
+        response_tasks: set[asyncio.Task] = set()
 
         async def capture_response(response) -> None:
             nonlocal pending_since_save
@@ -739,10 +985,15 @@ async def scrape(
             except Exception:
                 pass
 
-        page.on("response", lambda response: asyncio.create_task(capture_response(response)))
+        def schedule_capture(response) -> None:
+            task = asyncio.create_task(capture_response(response))
+            response_tasks.add(task)
+            task.add_done_callback(response_tasks.discard)
+
+        page.on("response", schedule_capture)
 
         print(f"[1/5] Opening: {search_url}")
-        await page.goto(search_url, timeout=90_000, wait_until="domcontentloaded")
+        await goto_with_retries(page, search_url)
 
         print("[2/5] Waiting for initial render ...")
         try:
@@ -755,16 +1006,28 @@ async def scrape(
         print("[3/5] Dismissing overlays ...")
         await dismiss_overlays(page)
 
+        # Wait for the product grid before starting pagination
+        print("[i] Waiting for initial product cards ...")
+        cards_ready = await _wait_for_cards(page, timeout_ms=30_000)
+        if not cards_ready:
+            log.warning("No product cards on initial load -- CAPTCHA or login wall?")
+
         product_link_count = await count_product_links(page)
         print(f"[i] Initial product links found: {product_link_count}")
 
-        print(f"[4/5] Scrolling to load up to {limit} products ...")
-        await scroll_to_load(page, limit)
+        # ── CHANGED: pagination instead of infinite scroll ─────────────────────
+        print(f"[4/5] Paginating through pages to collect up to {limit} products ...")
+        dom_products, page_json_products, pending_since_save = await paginate_to_load(
+            page=page,
+            target=limit,
+            captured_api_products=captured_api_products,
+            output_path=output_path,
+            checkpoint_size=checkpoint_size,
+            pending_since_save=pending_since_save,
+        )
+        # ── END CHANGE ─────────────────────────────────────────────────────────
 
-        print("[5/5] Extracting Columbia product data ...")
-        dom_products = await extract_products_from_dom(page)
-        page_json_products = await extract_products_from_page_json(page)
-
+        print("[5/5] Deduplicating and finalising Columbia product data ...")
         print(f"      DOM Columbia products: {len(dom_products)}")
         print(f"      Page JSON Columbia products: {len(page_json_products)}")
         print(f"      Captured API Columbia products: {len(captured_api_products)}")
@@ -778,6 +1041,15 @@ async def scrape(
             Path("myntra_debug.html").write_text(await page.content(), encoding="utf-8")
             await page.screenshot(path="myntra_debug.png", full_page=True)
             print("      Saved debug files: myntra_debug.html, myntra_debug.png")
+
+        page.remove_listener("response", schedule_capture)
+        if response_tasks:
+            done, pending = await asyncio.wait(response_tasks, timeout=10)
+            for task in pending:
+                task.cancel()
+            if pending:
+                with contextlib.suppress(Exception):
+                    await asyncio.gather(*pending, return_exceptions=True)
 
         await browser.close()
 
@@ -820,13 +1092,13 @@ async def main() -> None:
         use_indexer=not args.no_indexer,
     )
 
-    print(f"\n✅ {len(products)} Columbia products → '{args.output}'")
+    print(f"\n[OK] {len(products)} Columbia products -> '{args.output}'")
 
     if products:
         print("\nSample:")
         print(json.dumps(products[0], ensure_ascii=False, indent=4))
     else:
-        print("\n⚠ 0 Columbia products scraped.")
+        print("\n[WARN] 0 Columbia products scraped.")
         print("  Open myntra_debug.png/html to check for CAPTCHA, blocked page, or changed markup.")
         print("  Try visible mode first: python myntra_scraper.py --limit 50")
 

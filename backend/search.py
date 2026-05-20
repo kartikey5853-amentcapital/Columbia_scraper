@@ -125,5 +125,5 @@ if __name__ == "__main__":
 
     total = (datetime.now() - overall_start).total_seconds()
     print(f"{'='*55}")
-    print(f"  ✅  {len(sys.argv)-1} image(s) in {total:.2f}s")
+    print(f"  [OK] {len(sys.argv)-1} image(s) in {total:.2f}s")
     print(f"{'='*55}")

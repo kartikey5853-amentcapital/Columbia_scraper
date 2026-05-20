@@ -126,3 +126,55 @@ Mac
 
 Windows
 desktop.ini
+# ======================
+# Columbia Scraper
+# ======================
+
+# Browser profiles
+backend/columbia_data/google_profile/
+backend/ajio_profile/
+
+# Scraper debug files
+backend/ajio_debug.html
+backend/ajio_debug.png
+
+# FAISS / embeddings
+*.index
+*.pkl
+
+# Generated product datasets
+*_products.json
+
+# Browser/session/cache files
+LOCK
+LOG
+LOG.old
+CURRENT
+
+# Chrome cache folders
+Code Cache/
+GPUCache/
+GrShaderCache/
+GraphiteDawnCache/
+DawnGraphiteCache/
+DawnWebGPUCache/
+
+# Browser storage
+Sessions/
+Session Storage/
+Local Storage/
+
+# Chromium internal files
+BrowserMetrics/
+CrashpadMetrics*.pma
+
+# Temporary scraper outputs
+tmp/
+temp/
+
+# Large generated backend data
+backend/data_scraper/columbia_data/
+# Columbia generated data
+backend/columbia_data/*.index
+backend/columbia_data/*.pkl
+backend/columbia_data/*.json
