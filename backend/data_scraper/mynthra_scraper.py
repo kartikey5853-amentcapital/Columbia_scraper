@@ -1,4 +1,3 @@
-import argparse
 import asyncio
 import json
 import os
@@ -9,6 +8,13 @@ from urllib.parse import urlencode
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
+
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+DATA_DIR = BASE_DIR / "columbia_data"
+LOG_DIR = BASE_DIR / "logs"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 CONFIG = {
@@ -31,8 +37,13 @@ CONFIG = {
     "LOG_EVERY_NEW_PRODUCT": False,
     "LOG_PAGINATION_DEBUG": True,
     "REQUIRED_BRAND": "Columbia",
-    "OUTPUT_FILE": "myntra_product.json",
-    "LOG_FILE": "myntra_scraper.log",
+    "DETAIL_LOOKUP_WHEN_IMAGE_MISSING": True,
+    "REQUIRE_IMAGE_URL": True,
+    "REPAIR_EXISTING_MISSING_IMAGES": True,
+    # 0 means repair all existing records missing image_url before normal scraping.
+    "MAX_EXISTING_IMAGE_REPAIRS": 0,
+    "OUTPUT_FILE": str(DATA_DIR / "myntra_columbia_products.json"),
+    "LOG_FILE": str(LOG_DIR / "myntra_scraper.log"),
     "BASE_URL": "https://www.myntra.com",
 }
 
@@ -93,6 +104,10 @@ stats = {
     "unique_products": 0,
     "duplicates_skipped": 0,
     "non_columbia_filtered": 0,
+    "missing_images_seen": 0,
+    "image_detail_lookups": 0,
+    "image_detail_found": 0,
+    "existing_images_repaired": 0,
     "pages_failed": 0,
     "checkpoints": 0,
 }
@@ -131,10 +146,16 @@ def format_log_line(message, details):
         "unique_added_on_page",
         "duplicates_on_page",
         "non_columbia_filtered_on_page",
+        "missing_images_on_page",
+        "image_detail_found_on_page",
         "total_unique_products",
         "unique_products",
         "products_seen",
         "non_columbia_filtered",
+        "missing_images_seen",
+        "image_detail_lookups",
+        "image_detail_found",
+        "existing_images_repaired",
         "pages_visited",
         "pages_failed",
         "checkpoints",
@@ -208,6 +229,24 @@ def normalize_price(price):
     return re.sub(r"^Rs\.\s*", "Rs. ", price)
 
 
+def normalize_image_url(image_url):
+    image_url = re.sub(r"\s+", "", str(image_url or "")).strip()
+    if not image_url:
+        return ""
+    image_url = image_url.replace("\\/", "/").replace("&amp;", "&").strip("\"'")
+    if image_url.startswith("//"):
+        image_url = "https:" + image_url
+    if image_url.startswith("http://"):
+        image_url = "https://" + image_url.removeprefix("http://")
+    if not image_url.startswith("https://"):
+        return ""
+    if "assets.myntassets.com" not in image_url and "myntra.com" not in image_url:
+        return ""
+    if re.search(r"sprite|logo|placeholder|transparent|blank|icon|badge", image_url, re.IGNORECASE):
+        return ""
+    return image_url
+
+
 def normalize_brand(brand):
     return re.sub(r"\s+", " ", str(brand or "")).strip()
 
@@ -229,6 +268,7 @@ async def load_existing_products():
 
         dropped_non_brand = 0
         dropped_duplicates = 0
+        missing_images_loaded = 0
 
         for product in existing:
             product_id = str(product.get("product_id", ""))
@@ -244,14 +284,19 @@ async def load_existing_products():
                 continue
 
             product["brand"] = CONFIG["REQUIRED_BRAND"]
+            product["image_url"] = normalize_image_url(product.get("image_url", ""))
+            if not product["image_url"]:
+                missing_images_loaded += 1
             products_by_id[product_id] = product
 
         stats["unique_products"] = len(products_by_id)
+        stats["missing_images_seen"] += missing_images_loaded
         last_checkpoint_unique_count = len(products_by_id)
         stats["non_columbia_filtered"] += dropped_non_brand
         await log(
             "Loaded existing output file",
             unique_products=len(products_by_id),
+            missing_images_seen=missing_images_loaded,
             non_columbia_filtered=dropped_non_brand,
             duplicates_skipped=dropped_duplicates,
         )
@@ -265,6 +310,8 @@ async def write_checkpoint(reason):
     async with checkpoint_lock:
         async with product_lock:
             products = sorted(products_by_id.values(), key=lambda item: int(item["product_id"]))
+            if CONFIG["REQUIRE_IMAGE_URL"]:
+                products = [product for product in products if normalize_image_url(product.get("image_url", ""))]
 
         temp_path = OUTPUT_PATH.with_suffix(OUTPUT_PATH.suffix + ".tmp")
         temp_path.write_text(json.dumps(products, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -308,6 +355,17 @@ async def extract_products(page):
         """
         () => {
           const clean = (value) => (value || "").replace(/\\s+/g, " ").trim();
+          const bestFromSrcset = (srcset) => {
+            return (srcset || "")
+              .split(",")
+              .map((item) => item.trim().split(/\\s+/)[0])
+              .filter(Boolean)
+              .pop() || "";
+          };
+          const backgroundImage = (el) => {
+            const value = el ? getComputedStyle(el).backgroundImage || "" : "";
+            return (value.match(/url\\(["']?([^"')]+)["']?\\)/) || [])[1] || "";
+          };
           const absoluteUrl = (href) => {
             try {
               return new URL(href, window.location.origin).href;
@@ -331,8 +389,14 @@ async def extract_products(page):
               const imageUrl =
                 img?.currentSrc ||
                 img?.src ||
+                bestFromSrcset(img?.srcset) ||
+                bestFromSrcset(img?.getAttribute("data-srcset")) ||
+                img?.getAttribute("data-original") ||
+                img?.getAttribute("data-image") ||
                 img?.getAttribute("data-src") ||
                 img?.getAttribute("src") ||
+                backgroundImage(card.querySelector("[style*='background']")) ||
+                backgroundImage(card) ||
                 "";
 
               return {
@@ -348,6 +412,155 @@ async def extract_products(page):
         }
         """
     )
+
+
+async def detail_image_lookup(context, product, worker_id, label="", page_number=None):
+    stats["image_detail_lookups"] += 1
+    detail_page = await context.new_page()
+    try:
+        await detail_page.goto(
+            product["url"],
+            wait_until="domcontentloaded",
+            timeout=CONFIG["NAVIGATION_TIMEOUT_MS"],
+        )
+        await detail_page.wait_for_timeout(1200)
+        await detail_page.evaluate("() => window.scrollTo(0, Math.min(1000, document.body.scrollHeight))")
+        image_url = await detail_page.evaluate(
+            """
+            () => {
+              const candidates = [];
+              const add = (value) => {
+                if (!value) return;
+                const raw = String(value).trim().replace(/\\\\\\//g, "/").replace(/&amp;/g, "&");
+                if (!raw || raw.startsWith("data:") || /\\.svg(?:$|\\?)/i.test(raw)) return;
+                try {
+                  candidates.push(new URL(raw, location.origin).href);
+                } catch {}
+              };
+              const addSrcset = (srcset) => {
+                (srcset || "")
+                  .split(",")
+                  .map((item) => item.trim().split(/\\s+/)[0])
+                  .filter(Boolean)
+                  .forEach(add);
+              };
+              const crawl = (value, key = "") => {
+                if (!value) return;
+                if (typeof value === "string") {
+                  if (/assets\\.myntassets\\.com/i.test(value) || /image|img|src|url|media|thumbnail|gallery/i.test(key)) {
+                    add(value);
+                  }
+                  return;
+                }
+                if (Array.isArray(value)) {
+                  value.forEach((item) => crawl(item, key));
+                  return;
+                }
+                if (typeof value === "object") {
+                  for (const [key, child] of Object.entries(value)) {
+                    if (/image|img|src|url|media|thumbnail|gallery|base/i.test(key) || typeof child === "object") {
+                      crawl(child, key);
+                    }
+                  }
+                }
+              };
+
+              for (const script of document.querySelectorAll("script[type='application/ld+json'], script#__NEXT_DATA__")) {
+                try { crawl(JSON.parse(script.textContent || "null")); } catch {}
+              }
+
+              for (const script of document.querySelectorAll("script")) {
+                const text = script.textContent || "";
+                if (!/assets\\.myntassets\\.com|image|img|media/i.test(text)) continue;
+                for (const match of text.matchAll(/https?:\\\\?\\/\\\\?\\/assets\\.myntassets\\.com[^"'\\\\\\s]+/gi)) {
+                  add(match[0].replace(/\\\\\\//g, "/"));
+                }
+                for (const match of text.matchAll(/\\/\\/assets\\.myntassets\\.com[^"'\\\\\\s]+/gi)) {
+                  add("https:" + match[0].replace(/\\\\\\//g, "/"));
+                }
+                for (const match of text.matchAll(/(?:imageUrl|imageURL|image|src|thumbnail|baseUrl)"?\\s*:\\s*"([^"]+)"/gi)) {
+                  add(match[1]);
+                }
+              }
+
+              for (const meta of document.querySelectorAll("meta[property='og:image'], meta[property='og:image:secure_url'], meta[name='twitter:image'], meta[itemprop='image']")) {
+                add(meta.getAttribute("content"));
+              }
+
+              for (const source of document.querySelectorAll("picture source")) {
+                addSrcset(source.getAttribute("srcset"));
+                addSrcset(source.getAttribute("data-srcset"));
+              }
+
+              for (const img of document.querySelectorAll("img")) {
+                add(img.currentSrc);
+                add(img.src);
+                add(img.getAttribute("data-src"));
+                add(img.getAttribute("data-original"));
+                add(img.getAttribute("data-lazy"));
+                add(img.getAttribute("data-lazy-src"));
+                add(img.getAttribute("data-image"));
+                add(img.getAttribute("data-img"));
+                addSrcset(img.srcset);
+                addSrcset(img.getAttribute("srcset"));
+                addSrcset(img.getAttribute("data-srcset"));
+                addSrcset(img.getAttribute("data-lazy-srcset"));
+              }
+
+              for (const node of document.querySelectorAll("*")) {
+                const background = window.getComputedStyle(node).backgroundImage || "";
+                for (const match of background.matchAll(/url\\(["']?([^"')]+)["']?\\)/gi)) {
+                  add(match[1]);
+                }
+              }
+
+              const cleaned = [...new Set(candidates)]
+                .map((url) => url.replace(/\\\\\\//g, "/").replace(/&amp;/g, "&"))
+                .filter((url) => /https:\\/\\/assets\\.myntassets\\.com/i.test(url))
+                .filter((url) => !/sprite|logo|placeholder|transparent|blank|icon|badge/i.test(url));
+
+              cleaned.sort((a, b) => {
+                const score = (url) => {
+                  let value = 0;
+                  if (/\\/assets\\/images\\//i.test(url)) value += 8;
+                  if (/-1\\./.test(url) || /_1\\./.test(url)) value += 3;
+                  if (/h_\\d+|w_\\d+/i.test(url)) value += 2;
+                  if (/q_\\d+|q_auto/i.test(url)) value += 1;
+                  if (/thumb|small|swatch|brand|banner/i.test(url)) value -= 5;
+                  return value;
+                };
+                return score(b) - score(a) || b.length - a.length;
+              });
+
+              return cleaned[0] || "";
+            }
+            """
+        )
+        image_url = normalize_image_url(image_url)
+        if image_url:
+            stats["image_detail_found"] += 1
+            await log(
+                "Recovered image from detail page",
+                worker_id=worker_id,
+                label=label,
+                page_number=page_number,
+                product_id=product.get("product_id", ""),
+                image_url=image_url,
+            )
+        return image_url
+    except Exception as error:
+        await log(
+            "Detail image lookup failed",
+            worker_id=worker_id,
+            label=label,
+            page_number=page_number,
+            product_id=product.get("product_id", ""),
+            error=str(error),
+            level="WARN",
+        )
+        return ""
+    finally:
+        await close_page(detail_page)
 
 
 async def page_signature(page):
@@ -408,22 +621,53 @@ async def scrape_page(page, query, page_number, worker_id, open_page=False):
             added = 0
             duplicates = 0
             non_columbia_filtered = 0
+            missing_images = 0
+            image_detail_found_on_page = 0
             scraped_at = timestamp()
             should_checkpoint = False
             added_product_logs = []
+            prepared_products = []
+
+            for product in products:
+                product_id = product_id_from_url(product["url"]) or product["product_id"]
+                if not product_id:
+                    continue
+
+                if not is_required_brand(product.get("brand", "")):
+                    non_columbia_filtered += 1
+                    continue
+
+                product["product_id"] = product_id
+                product["image_url"] = normalize_image_url(product.get("image_url", ""))
+                if not product["image_url"]:
+                    missing_images += 1
+                    stats["missing_images_seen"] += 1
+                    if CONFIG["DETAIL_LOOKUP_WHEN_IMAGE_MISSING"]:
+                        recovered_image_url = await detail_image_lookup(
+                            page.context,
+                            product,
+                            worker_id,
+                            label=label,
+                            page_number=page_number,
+                        )
+                        if recovered_image_url:
+                            product["image_url"] = recovered_image_url
+                            image_detail_found_on_page += 1
+                    if CONFIG["REQUIRE_IMAGE_URL"] and not product["image_url"]:
+                        continue
+
+                prepared_products.append(product)
 
             async with product_lock:
-                for product in products:
-                    product_id = product_id_from_url(product["url"]) or product["product_id"]
-                    if not product_id:
-                        continue
-
-                    if not is_required_brand(product.get("brand", "")):
-                        non_columbia_filtered += 1
-                        continue
+                for product in prepared_products:
+                    product_id = product["product_id"]
 
                     if product_id in products_by_id:
                         duplicates += 1
+                        if not products_by_id[product_id].get("image_url") and product.get("image_url"):
+                            products_by_id[product_id]["image_url"] = product["image_url"]
+                            stats["existing_images_repaired"] += 1
+                            should_checkpoint = True
                         continue
 
                     products_by_id[product_id] = {
@@ -472,6 +716,8 @@ async def scrape_page(page, query, page_number, worker_id, open_page=False):
                 unique_added_on_page=added,
                 duplicates_on_page=duplicates,
                 non_columbia_filtered_on_page=non_columbia_filtered,
+                missing_images_on_page=missing_images,
+                image_detail_found_on_page=image_detail_found_on_page,
                 total_unique_products=len(products_by_id),
                 elapsed_seconds=round((datetime.now() - started_at).total_seconds(), 2),
             )
@@ -794,7 +1040,54 @@ async def scrape_query(context, query_index, worker_id):
         await log("Finished query", worker_id=worker_id, label=label, total_unique_products=len(products_by_id))
 
 
-async def worker_with_context(context, worker_id, queue):
+async def repair_existing_missing_images(context, worker_id, repair_queue):
+    repaired_by_worker = 0
+    while True:
+        try:
+            product_id = repair_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+        try:
+            async with product_lock:
+                product = dict(products_by_id.get(product_id) or {})
+
+            if not product or product.get("image_url") or not product.get("url"):
+                continue
+
+            image_url = await detail_image_lookup(
+                context,
+                product,
+                worker_id,
+                label="Image Repair",
+            )
+            if not image_url:
+                continue
+
+            async with product_lock:
+                if product_id in products_by_id and not products_by_id[product_id].get("image_url"):
+                    products_by_id[product_id]["image_url"] = image_url
+                    stats["existing_images_repaired"] += 1
+                    repaired_by_worker += 1
+
+            if stats["existing_images_repaired"] % CONFIG["CHECKPOINT_EVERY_UNIQUE_ITEMS"] == 0:
+                await write_checkpoint("Repaired missing image URLs")
+        finally:
+            repair_queue.task_done()
+
+    if repaired_by_worker:
+        await log(
+            "Finished image repair batch",
+            worker_id=worker_id,
+            existing_images_repaired=repaired_by_worker,
+            total_unique_products=len(products_by_id),
+        )
+
+
+async def worker_with_context(context, worker_id, queue, repair_queue):
+    if repair_queue is not None:
+        await repair_existing_missing_images(context, worker_id, repair_queue)
+
     while True:
         try:
             query_index = queue.get_nowait()
@@ -808,10 +1101,10 @@ async def worker_with_context(context, worker_id, queue):
             queue.task_done()
 
 
-async def worker_with_browser(playwright, worker_id, queue):
+async def worker_with_browser(playwright, worker_id, queue, repair_queue):
     browser, context = await create_browser_context(playwright, worker_id=worker_id)
     try:
-        await worker_with_context(context, worker_id, queue)
+        await worker_with_context(context, worker_id, queue, repair_queue)
     finally:
         await context.close()
         await browser.close()
@@ -819,11 +1112,6 @@ async def worker_with_browser(playwright, worker_id, queue):
 
 
 async def main():
-    args = parse_args()
-    CONFIG["HEADLESS"] = args.headless
-    CONFIG["CONCURRENT_TABS"] = args.concurrency
-    CONFIG["CONCURRENCY_MODE"] = args.concurrency_mode
-
     LOG_PATH.write_text("", encoding="utf-8")
     await load_existing_products()
     await log_separator()
@@ -842,11 +1130,30 @@ async def main():
         for query_index in range(len(SEARCH_QUERIES)):
             queue.put_nowait(query_index)
 
+        repair_queue = None
+        if CONFIG["REPAIR_EXISTING_MISSING_IMAGES"]:
+            missing_image_ids = [
+                product_id
+                for product_id, product in products_by_id.items()
+                if not product.get("image_url")
+            ]
+            if CONFIG["MAX_EXISTING_IMAGE_REPAIRS"] > 0:
+                missing_image_ids = missing_image_ids[: CONFIG["MAX_EXISTING_IMAGE_REPAIRS"]]
+
+            repair_queue = asyncio.Queue()
+            for product_id in missing_image_ids:
+                repair_queue.put_nowait(product_id)
+
+            await log(
+                "Queued existing missing image repairs",
+                missing_images_seen=len(missing_image_ids),
+            )
+
         worker_count = min(CONFIG["CONCURRENT_TABS"], len(SEARCH_QUERIES))
 
         if CONFIG["CONCURRENCY_MODE"] == "browsers":
             workers = [
-                asyncio.create_task(worker_with_browser(playwright, worker_id + 1, queue))
+                asyncio.create_task(worker_with_browser(playwright, worker_id + 1, queue, repair_queue))
                 for worker_id in range(worker_count)
             ]
 
@@ -857,7 +1164,7 @@ async def main():
         elif CONFIG["CONCURRENCY_MODE"] == "tabs":
             browser, context = await create_browser_context(playwright, worker_id="shared")
             workers = [
-                asyncio.create_task(worker_with_context(context, worker_id + 1, queue))
+                asyncio.create_task(worker_with_context(context, worker_id + 1, queue, repair_queue))
                 for worker_id in range(worker_count)
             ]
 
@@ -871,17 +1178,6 @@ async def main():
             raise ValueError('CONFIG["CONCURRENCY_MODE"] must be "browsers" or "tabs"')
 
     await log("Scraper finished", **stats)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Scrape Columbia products from Myntra.")
-    parser.add_argument("--headless", action="store_true", help="Run browser invisibly")
-    parser.add_argument("--concurrency", type=int, default=CONFIG["CONCURRENT_TABS"],
-                        help="Number of concurrent workers")
-    parser.add_argument("--concurrency-mode", choices=["browsers", "tabs"],
-                        default=CONFIG["CONCURRENCY_MODE"],
-                        help="Use multiple browsers or tabs")
-    return parser.parse_args()
 
 
 if __name__ == "__main__":

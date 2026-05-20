@@ -7,4 +7,6 @@ numpy
 fastapi
 uvicorn[standard]
 python-multipart
- 
+undetected_chromedriver
+open_clip_torch
+pyperclip

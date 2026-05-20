@@ -30,7 +30,7 @@ from playwright.async_api import async_playwright, TimeoutError as PlaywrightTim
 
 DEFAULT_SEARCH_URL = (
     "https://www.tatacliq.com/search/"
-    "?q=columbia%3Arelevance%3AinStockFlag%3Atrue"
+    "?q=columbia%3Arelevance"
     "%3Abrand%3AMBH11B13628%3Abrand%3AMBH13B13628%3Abrand%3AMBH16B13628"
 )
 
@@ -44,6 +44,7 @@ INDEX_FILE = DATA_DIR / "embeddings_tatacliq.index"
 METADATA_FILE = DATA_DIR / "metadata_tatacliq.pkl"
 CHECKPOINT_SIZE = 25
 BASE_URL = "https://www.tatacliq.com"
+IMAGE_LOOKUP_CONCURRENCY = 4
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -70,6 +71,34 @@ def absolute_url(url: str | None) -> str | None:
     return urljoin(BASE_URL, url)
 
 
+def normalize_image_url(image_url: Any) -> str | None:
+    image_url = clean_text(image_url)
+    if not image_url:
+        return None
+
+    image_url = image_url.replace("\\/", "/").replace("&amp;", "&").strip("\"'")
+    if image_url.startswith("//"):
+        image_url = "https:" + image_url
+    image_url = absolute_url(image_url)
+    if not image_url:
+        return None
+    if image_url.startswith("http://"):
+        image_url = "https://" + image_url.removeprefix("http://")
+
+    lowered = image_url.lower()
+    if (
+        lowered.startswith("data:")
+        or lowered.endswith(".svg")
+        or any(token in lowered for token in ["placeholder", "blank", "transparent", "sprite", "logo"])
+    ):
+        return None
+
+    if not any(token in lowered for token in ["tatacliq", "cliq", "/images/", "/image/", ".jpg", ".jpeg", ".png", ".webp"]):
+        return None
+
+    return image_url
+
+
 def extract_product_id(url: str | None) -> str | None:
     if not url:
         return None
@@ -92,8 +121,34 @@ def first_value(obj: dict, keys: list[str]) -> Any:
     return None
 
 
+def normalize_product_key(value: Any) -> str | None:
+    value = clean_text(value)
+    return value.casefold() if value else None
+
+
 def product_key(product: dict) -> str | None:
-    return product.get("product_id") or extract_product_id(product.get("url")) or product.get("url") or product.get("name")
+    key = product.get("product_id") or extract_product_id(product.get("url")) or product.get("url") or product.get("name")
+    return normalize_product_key(key)
+
+
+def is_real_tatacliq_product(product: dict, require_image: bool = False) -> bool:
+    product_id = clean_text(product.get("product_id")) or extract_product_id(product.get("url"))
+    url = clean_text(product.get("url"))
+    name = clean_text(product.get("name"))
+
+    if not product_id or not re.match(r"^mp\d+$", product_id, re.IGNORECASE):
+        return False
+    if not url or "/p-" not in url.lower():
+        return False
+    if not name or name.casefold() in {"columbia", "new arrivals", "discounts", "popularity", "price low to high", "price high to low"}:
+        return False
+    if require_image and not has_good_image_url(product.get("image_url")):
+        return False
+
+    product["product_id"] = product_id.upper()
+    product["url"] = absolute_url(url)
+    product["image_url"] = normalize_image_url(product.get("image_url"))
+    return True
 
 
 def load_existing_products(output_path: Path) -> list[dict]:
@@ -104,18 +159,7 @@ def load_existing_products(output_path: Path) -> list[dict]:
 
 
 def has_good_image_url(value: Any) -> bool:
-    url = clean_text(value)
-    if not url:
-        return False
-
-    lowered = url.lower()
-    return not (
-        lowered.startswith("data:")
-        or lowered.endswith(".svg")
-        or "placeholder" in lowered
-        or "blank" in lowered
-        or "transparent" in lowered
-    )
+    return normalize_image_url(value) is not None
 
 
 def merge_product_record(existing: dict, incoming: dict) -> dict:
@@ -123,8 +167,9 @@ def merge_product_record(existing: dict, incoming: dict) -> dict:
 
     for key, value in incoming.items():
         if key == "image_url":
-            if has_good_image_url(value) and not has_good_image_url(merged.get("image_url")):
-                merged[key] = value
+            normalized = normalize_image_url(value)
+            if normalized and not has_good_image_url(merged.get("image_url")):
+                merged[key] = normalized
             continue
 
         if value not in (None, "") and merged.get(key) in (None, ""):
@@ -138,6 +183,9 @@ def merge_products(existing: list[dict], incoming: list[dict]) -> list[dict]:
     order = []
 
     for product in existing + incoming:
+        if not is_real_tatacliq_product(product):
+            continue
+
         key = product_key(product)
         if not key:
             continue
@@ -158,6 +206,7 @@ def checkpoint_save(output_path: Path, incoming: list[dict], pending: int, check
 
     existing = load_existing_products(output_path)
     merged = merge_products(existing, incoming)
+    merged = [product for product in merged if is_real_tatacliq_product(product, require_image=True)]
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info("Saved %s products to %s", len(merged), output_path)
@@ -242,21 +291,42 @@ def extract_image(value: Any) -> str | None:
         return None
 
     if isinstance(value, str):
-        url = value.strip()
-        if not url or url.startswith("data:") or url.endswith(".svg"):
+        if "," in value and re.search(r"\s+\d+(?:w|x)\b", value):
+            parts = [item.strip().split()[0] for item in value.split(",")]
+            for part in reversed(parts):
+                image = normalize_image_url(part)
+                if image:
+                    return image
             return None
-        return absolute_url(url)
+
+        return normalize_image_url(value)
 
     if isinstance(value, dict):
         for key in [
             "url",
             "src",
+            "srcset",
+            "img",
             "imageUrl",
             "imageURL",
+            "image_url",
             "image",
             "thumbnail",
             "thumbnailUrl",
+            "thumbnail_url",
             "baseUrl",
+            "baseURL",
+            "productImage",
+            "productImageUrl",
+            "product_image",
+            "defaultImage",
+            "mainImage",
+            "largeImage",
+            "mediumImage",
+            "smallImage",
+            "plpImage",
+            "pdpImage",
+            "galleryImage",
         ]:
             found = first_value(value, [key])
             image = extract_image(found)
@@ -361,9 +431,11 @@ def normalize_product(raw: dict) -> dict | None:
         url = None
 
     looks_like_product = bool(
-        (url and "/p-" in url)
-        or (product_id and name)
-        or (name and price and image_url)
+        product_id
+        and re.match(r"^mp\d+$", product_id, re.IGNORECASE)
+        and url
+        and "/p-" in url.lower()
+        and name
     )
 
     if not looks_like_product:
@@ -712,11 +784,182 @@ async def extract_products_from_page_json(page) -> list[dict]:
     return products
 
 
-def dedupe_products(products: list[dict], limit: int) -> list[dict]:
+async def detail_image_lookup(context, product: dict, index: int, total: int) -> str | None:
+    url = product.get("url")
+    if not url:
+        return None
+
+    detail_page = await context.new_page()
+    try:
+        await detail_page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        try:
+            await detail_page.wait_for_load_state("networkidle", timeout=12_000)
+        except PlaywrightTimeoutError:
+            pass
+
+        await detail_page.wait_for_timeout(1000)
+        await detail_page.evaluate("() => window.scrollTo(0, Math.min(1200, document.body.scrollHeight))")
+        await detail_page.wait_for_timeout(500)
+
+        image_url = await detail_page.evaluate(
+            r"""() => {
+                const candidates = [];
+                const add = (value) => {
+                    if (!value) return;
+                    const raw = String(value).trim().replace(/\\\//g, '/').replace(/&amp;/g, '&');
+                    if (!raw || raw.startsWith('data:') || /\.svg(?:$|\?)/i.test(raw)) return;
+                    try {
+                        candidates.push(new URL(raw, location.origin).href);
+                    } catch {}
+                };
+
+                const addSrcset = (srcset) => {
+                    (srcset || '')
+                        .split(',')
+                        .map((item) => item.trim().split(/\s+/)[0])
+                        .filter(Boolean)
+                        .forEach(add);
+                };
+
+                const crawl = (value, key = '') => {
+                    if (!value) return;
+                    if (typeof value === 'string') {
+                        if (/image|img|src|url|media|thumbnail|gallery/i.test(key) || /tatacliq|\/images?\//i.test(value)) {
+                            add(value);
+                        }
+                        return;
+                    }
+                    if (Array.isArray(value)) {
+                        value.forEach((item) => crawl(item, key));
+                        return;
+                    }
+                    if (typeof value === 'object') {
+                        for (const [childKey, child] of Object.entries(value)) {
+                            if (/image|img|src|url|media|thumbnail|gallery|base/i.test(childKey) || typeof child === 'object') {
+                                crawl(child, childKey);
+                            }
+                        }
+                    }
+                };
+
+                for (const script of document.querySelectorAll("script[type='application/ld+json'], script#__NEXT_DATA__")) {
+                    try { crawl(JSON.parse(script.textContent || 'null')); } catch {}
+                }
+
+                for (const script of document.querySelectorAll('script')) {
+                    const text = script.textContent || '';
+                    if (!/tatacliq|img|image|media/i.test(text)) continue;
+
+                    for (const match of text.matchAll(/https?:\\?\/\\?\/[^"'\\\s<>]+(?:tatacliq|cliq|\/images?\/)[^"'\\\s<>]*/gi)) {
+                        add(match[0]);
+                    }
+                    for (const match of text.matchAll(/\/\/[^"'\\\s<>]+(?:tatacliq|cliq|\/images?\/)[^"'\\\s<>]*/gi)) {
+                        add('https:' + match[0]);
+                    }
+                    for (const match of text.matchAll(/(?:imageUrl|imageURL|image|src|thumbnail|baseUrl)"?\s*:\s*"([^"]+)"/gi)) {
+                        add(match[1]);
+                    }
+                }
+
+                for (const meta of document.querySelectorAll(
+                    "meta[property='og:image'], meta[property='og:image:secure_url'], meta[name='twitter:image'], meta[itemprop='image']"
+                )) {
+                    add(meta.getAttribute('content'));
+                }
+
+                for (const source of document.querySelectorAll('picture source')) {
+                    addSrcset(source.getAttribute('srcset'));
+                    addSrcset(source.getAttribute('data-srcset'));
+                }
+
+                for (const img of document.querySelectorAll('img')) {
+                    add(img.currentSrc);
+                    add(img.src);
+                    add(img.getAttribute('data-src'));
+                    add(img.getAttribute('data-original'));
+                    add(img.getAttribute('data-lazy'));
+                    add(img.getAttribute('data-lazy-src'));
+                    add(img.getAttribute('data-image'));
+                    add(img.getAttribute('data-img'));
+                    addSrcset(img.srcset);
+                    addSrcset(img.getAttribute('srcset'));
+                    addSrcset(img.getAttribute('data-srcset'));
+                    addSrcset(img.getAttribute('data-lazy-srcset'));
+                }
+
+                for (const node of document.querySelectorAll('*')) {
+                    const background = window.getComputedStyle(node).backgroundImage || '';
+                    for (const match of background.matchAll(/url\(["']?([^"')]+)["']?\)/gi)) {
+                        add(match[1]);
+                    }
+                }
+
+                const cleaned = [...new Set(candidates)]
+                    .map((url) => url.replace(/\\\//g, '/').replace(/&amp;/g, '&'))
+                    .filter((url) => /^https:\/\//i.test(url))
+                    .filter((url) => /tatacliq|cliq|\/images?\//i.test(url))
+                    .filter((url) => !/sprite|logo|placeholder|transparent|blank|icon|badge/i.test(url));
+
+                const score = (url) => {
+                    let value = 0;
+                    const lower = url.toLowerCase();
+                    if (/img\.tatacliq\.com/i.test(url)) value += 30;
+                    if (/\/images\/i/i.test(url)) value += 20;
+                    if (/\/image/i.test(url)) value += 12;
+                    if (/product|pdp|plp|catalog|large|zoom/i.test(url)) value += 8;
+                    if (/\.(jpg|jpeg|png|webp)(?:$|\?)/i.test(url)) value += 5;
+                    if (/w[_=-]?\d{3,4}|width[=:_-]?\d{3,4}/i.test(url)) value += 3;
+                    if (/h[_=-]?\d{3,4}|height[=:_-]?\d{3,4}/i.test(url)) value += 3;
+                    if (/thumb|small|swatch|brand|seller|banner|desktop|mobile/.test(lower)) value -= 8;
+                    return value;
+                };
+
+                cleaned.sort((a, b) => score(b) - score(a) || b.length - a.length);
+                return cleaned[0] || '';
+            }"""
+        )
+
+        image_url = normalize_image_url(image_url)
+        if image_url:
+            print(f"      Image recovered {index}/{total}: {product.get('product_id') or product.get('name')}")
+        return image_url
+
+    except Exception as exc:
+        log.warning(
+            "Image lookup failed for %s: %s",
+            product.get("product_id") or product.get("url") or product.get("name"),
+            exc,
+        )
+        return None
+    finally:
+        await detail_page.close()
+
+
+async def recover_missing_image_urls(context, products: list[dict]) -> None:
+    missing = [product for product in products if not has_good_image_url(product.get("image_url")) and product.get("url")]
+    if not missing:
+        return
+
+    print(f"      Recovering missing image URLs from detail pages: {len(missing)}")
+    semaphore = asyncio.Semaphore(IMAGE_LOOKUP_CONCURRENCY)
+
+    async def recover_one(index: int, product: dict) -> None:
+        async with semaphore:
+            image_url = await detail_image_lookup(context, product, index, len(missing))
+            if image_url:
+                product["image_url"] = image_url
+
+    await asyncio.gather(*(recover_one(index, product) for index, product in enumerate(missing, start=1)))
+
+
+def dedupe_products(products: list[dict], limit: int | None = None) -> list[dict]:
     out_by_key = {}
     order = []
 
     for product in products:
+        if not is_real_tatacliq_product(product):
+            continue
+
         key = product_key(product)
         if not key:
             continue
@@ -726,6 +969,9 @@ def dedupe_products(products: list[dict], limit: int) -> list[dict]:
         else:
             order.append(key)
             out_by_key[key] = product
+
+    if limit is None:
+        return [out_by_key[key] for key in order]
 
     return [out_by_key[key] for key in order[:limit]]
 
@@ -838,10 +1084,27 @@ async def scrape(
         print(f"      Page JSON products: {len(json_products)}")
         print(f"      Captured API products: {len(captured_api_products)}")
 
+        raw_products = dom_products + captured_api_products + json_products
+        real_candidates = [product for product in raw_products if is_real_tatacliq_product(product)]
+        print(f"      Real product candidates before dedupe: {len(real_candidates)}")
+
         products = dedupe_products(
-            dom_products + captured_api_products + json_products,
+            real_candidates,
             limit,
         )
+        print(f"      Unique real products before image recovery: {len(products)}")
+        for product in products:
+            product["image_url"] = normalize_image_url(product.get("image_url"))
+
+        await recover_missing_image_urls(context, products)
+        before_image_filter = len(products)
+        products = [product for product in products if is_real_tatacliq_product(product, require_image=True)]
+        print(f"      Unique real products with image_url: {len(products)}")
+        if len(products) < before_image_filter:
+            print(f"      Dropped after image recovery: {before_image_filter - len(products)}")
+        missing_images = sum(1 for product in products if not has_good_image_url(product.get("image_url")))
+        if missing_images:
+            log.warning("%s products still have no image_url after detail-page recovery.", missing_images)
 
         if not products:
             Path("tatacliq_debug.html").write_text(await page.content(), encoding="utf-8")
