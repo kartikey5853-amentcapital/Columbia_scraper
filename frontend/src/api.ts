@@ -83,8 +83,18 @@ export async function startAmazonScrape() {
   return response.data;
 }
 
+export async function startAmazonScrapeWithParams(params) {
+  const response = await api.post("/start-amazon-scrape", null, { params });
+  return response.data;
+}
+
 export async function startMyntraScrape() {
   const response = await api.post("/start-myntra-scrape");
+  return response.data;
+}
+
+export async function startMyntraScrapeWithParams(params) {
+  const response = await api.post("/start-myntra-scrape", null, { params });
   return response.data;
 }
 
@@ -98,8 +108,23 @@ export async function startTatacliqScrape() {
   return response.data;
 }
 
+export async function startTatacliqScrapeWithParams(params) {
+  const response = await api.post("/start-tatacliq-scrape", null, { params });
+  return response.data;
+}
+
 export async function fetchScraperStatus(lines = 120) {
   const response = await api.get(`/scraper-status?lines=${lines}`);
+  return response.data;
+}
+
+export async function fetchIndexFiles() {
+  const response = await api.get("/index-files");
+  return response.data;
+}
+
+export async function buildIndex(platform) {
+  const response = await api.post(`/build-index/${platform}`);
   return response.data;
 }
 
@@ -115,5 +140,10 @@ export async function uploadIndexFile(platform, fileType, file) {
     formData,
     { headers: { "Content-Type": "multipart/form-data" } }
   );
+  return response.data;
+}
+
+export async function fetchProductFromUrl(platform, url) {
+  const response = await api.post("/product-from-url", { platform, url });
   return response.data;
 }

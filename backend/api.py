@@ -26,6 +26,8 @@ from fastapi import FastAPI, File, Form, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from PIL import Image
+from product_url_models import ProductUrlRequest
+from product_url_service import fetch_product_from_url
 
 from search import load_index, load_model, embed_query
 
@@ -111,6 +113,12 @@ SCRAPER_SCRIPTS = {
     "tatacliq": "tata_scraper.py",
 }
 _scraper_processes: dict[str, Optional[subprocess.Popen]] = {
+    "amazon": None,
+    "myntra": None,
+    "ajio": None,
+    "tatacliq": None,
+}
+_indexer_processes: dict[str, Optional[subprocess.Popen]] = {
     "amazon": None,
     "myntra": None,
     "ajio": None,
@@ -548,7 +556,7 @@ def open_profile():
     return {"status": "started"}
 
 
-def _start_scraper(platform: str) -> dict:
+def _start_scraper(platform: str, headless: bool = False, concurrency: Optional[int] = None) -> dict:
     process = _scraper_processes.get(platform)
     if process and process.poll() is None:
         return {"status": "already_running"}
@@ -573,8 +581,14 @@ def _start_scraper(platform: str) -> dict:
         log_handle = open(log_path, "a", encoding="utf-8")
         _scraper_log_handles[platform] = log_handle
 
+    args = [python_exe, script_path]
+    if headless:
+        args.append("--headless")
+    if concurrency and platform in {"amazon", "myntra"}:
+        args.extend(["--concurrency", str(concurrency)])
+
     _scraper_processes[platform] = subprocess.Popen(
-        [python_exe, script_path],
+        args,
         cwd=os.path.dirname(__file__),
         stdout=log_handle,
         stderr=log_handle,
@@ -584,23 +598,82 @@ def _start_scraper(platform: str) -> dict:
 
 
 @app.post("/start-amazon-scrape")
-def start_amazon_scrape():
-    return _start_scraper("amazon")
+def start_amazon_scrape(
+    headless: bool = Query(False),
+    concurrency: int = Query(1, ge=1, le=10),
+):
+    return _start_scraper("amazon", headless=headless, concurrency=concurrency)
 
 
 @app.post("/start-myntra-scrape")
-def start_myntra_scrape():
-    return _start_scraper("myntra")
+def start_myntra_scrape(
+    headless: bool = Query(False),
+    concurrency: int = Query(4, ge=1, le=10),
+):
+    return _start_scraper("myntra", headless=headless, concurrency=concurrency)
 
 
 @app.post("/start-ajio-scrape")
-def start_ajio_scrape():
-    return _start_scraper("ajio")
+def start_ajio_scrape(
+    headless: bool = Query(False),
+):
+    return _start_scraper("ajio", headless=headless)
 
 
 @app.post("/start-tatacliq-scrape")
-def start_tatacliq_scrape():
-    return _start_scraper("tatacliq")
+def start_tatacliq_scrape(
+    headless: bool = Query(False),
+):
+    return _start_scraper("tatacliq", headless=headless)
+
+
+@app.post("/build-index/{platform}")
+def build_index(platform: str):
+    platform = platform.lower()
+    process = _indexer_processes.get(platform)
+    if process and process.poll() is None:
+        return {"status": "already_running"}
+
+    files = PLATFORM_FILES.get(platform)
+    if not files:
+        return JSONResponse({"error": "Unknown platform"}, status_code=404)
+
+    script_path = BASE_DIR / "build_index.py"
+    if not script_path.exists():
+        return JSONResponse({"error": "Indexer not found"}, status_code=404)
+
+    python_exe = sys.executable
+    venv_python = BASE_DIR / "env" / "Scripts" / "python.exe"
+    if venv_python.exists():
+        python_exe = str(venv_python)
+
+    log_path = files.get("indexer_log")
+    log_handle = None
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = open(log_path, "a", encoding="utf-8")
+
+    args = [
+        python_exe,
+        str(script_path),
+        "--products",
+        str(files["products"]),
+        "--index",
+        str(files["index"]),
+        "--metadata",
+        str(files["metadata"]),
+    ]
+    if log_path:
+        args.extend(["--log", str(log_path)])
+
+    _indexer_processes[platform] = subprocess.Popen(
+        args,
+        cwd=str(BASE_DIR),
+        stdout=log_handle,
+        stderr=log_handle,
+    )
+
+    return {"status": "started"}
 
 
 def reload_platform_index(platform: str) -> None:
@@ -734,3 +807,16 @@ async def upload_index_file(
     reload_platform_index(platform)
 
     return {"status": "uploaded", "path": str(target)}
+
+
+@app.post("/product-from-url")
+def product_from_url(payload: ProductUrlRequest):
+    platform = payload.platform.lower()
+    if platform not in PLATFORM_FILES:
+        return JSONResponse({"error": "Unknown platform"}, status_code=404)
+
+    product = fetch_product_from_url(platform, payload.url)
+    if not product:
+        return JSONResponse({"error": "Unable to fetch product"}, status_code=400)
+
+    return product

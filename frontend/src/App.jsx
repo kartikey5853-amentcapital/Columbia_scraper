@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BrowserRouter, NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { BrowserRouter, NavLink, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import * as XLSX from "xlsx";
 import {
   openGoogleProfile,
   scrapeProductsStream,
-  startAmazonScrape,
-  startMyntraScrape,
-  startTatacliqScrape,
+  startAmazonScrapeWithParams,
+  startMyntraScrapeWithParams,
+  startTatacliqScrapeWithParams,
   fetchScraperStatus,
+  fetchIndexFiles,
+  buildIndex,
+  fetchProductFromUrl,
   getIndexFileUrl,
   uploadIndexFile
 } from "./api";
@@ -15,15 +18,6 @@ import {
 // ─── AJIO removed from platform order ───────────────────────────────────────
 const PLATFORM_ORDER = ["amazon", "myntra", "tatacliq"];
 const DASHBOARD_HISTORY_KEY = "columbia-search-history";
-const WORKFLOW_STEPS = [
-  "Uploading Images",
-  "Preparing Search",
-  "Marketplace Analysis",
-  "FashionCLIP Matching",
-  "Similarity Ranking",
-  "Validation",
-  "Finalizing Results"
-];
 
 function readSearchHistory() {
   try {
@@ -295,8 +289,9 @@ function AccurateSearchWorkspace() {
   const [showGoogleProgress, setShowGoogleProgress] = useState(false);
   const [profileStatus, setProfileStatus] = useState("");
   // No tab state needed — results always render grouped by image
-  const [modalOpen, setModalOpen] = useState(false);
   const [doneCount, setDoneCount] = useState(0);
+  const [overrides, setOverrides] = useState({});
+  const [overrideInputs, setOverrideInputs] = useState({});
   const resultsRef = useRef(null);
   const pendingResultsRef = useRef([]);
 
@@ -322,19 +317,15 @@ function AccurateSearchWorkspace() {
     [previews]
   );
 
-  // ─── kept for sidebar metrics only ──────────────────────────────────────
-  const totalClipMatches = useMemo(() => {
-    return results.reduce((sum, group) => sum + Object.keys(group.columbia_matches || {}).length, 0);
-  }, [results]);
-
   const progressPercent = files.length ? Math.min(100, Math.round((doneCount / files.length) * 100)) : 0;
-  const activeStep = Math.min(WORKFLOW_STEPS.length - 1, Math.floor((progressPercent / 100) * WORKFLOW_STEPS.length));
 
   const handleFiles = (selectedFiles) => {
     setError("");
     setResults([]);
     setDoneCount(0);
     setProgressByImage({});
+    setOverrides({});
+    setOverrideInputs({});
     if (!selectedFiles.length) {
       setFiles([]);
       return;
@@ -349,7 +340,6 @@ function AccurateSearchWorkspace() {
     }
 
     setLoading(true);
-    setModalOpen(true);
     setError("");
     setResults([]);
     pendingResultsRef.current = [];
@@ -374,6 +364,7 @@ function AccurateSearchWorkspace() {
               ...pendingResultsRef.current.filter((entry) => entry.image !== item.image),
               item
             ];
+            setResults([...pendingResultsRef.current]);
             setProgressByImage((prev) => ({
               ...prev,
               [item.image]: "Complete"
@@ -397,7 +388,6 @@ function AccurateSearchWorkspace() {
             setDoneCount(files.length);
             writeSearchHistory(buildHistoryEntry(finalResults, files.length, useGoogleLens));
             window.setTimeout(() => {
-              setModalOpen(false);
               resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
             }, 850);
           }
@@ -407,56 +397,124 @@ function AccurateSearchWorkspace() {
       setError(err.message || "Scrape failed.");
       setLoading(false);
       pendingResultsRef.current = [];
-      window.setTimeout(() => setModalOpen(false), 600);
+    }
+  };
+
+  const overrideKey = (imageName, platform) => `${imageName}::${platform}`;
+
+  const resolveListing = (group, platform) => {
+    const key = overrideKey(group.image, platform);
+    const override = overrides[key];
+    if (override?.status === "rejected") {
+      return { status: "rejected" };
+    }
+    if (override?.status === "manual") {
+      return { status: "manual", item: override.item };
+    }
+
+    const listing = (group.listings || []).find((item) => item.platform === platform);
+    if (listing) {
+      const hasData = Boolean(
+        listing.url ||
+        listing.image_url ||
+        listing.price ||
+        (listing.product_name && listing.product_name !== "Not Found")
+      );
+      if (hasData) {
+        return { status: "marketplace", item: listing };
+      }
+    }
+
+    return { status: "empty" };
+  };
+
+  const pickDisplayItem = (group, platform, resolved) => {
+    if (resolved?.status === "manual") return resolved.item;
+    if (resolved?.status === "marketplace") return resolved.item;
+
+    const clip = (group.columbia_matches || {})[platform];
+    if (clip && (clip.name || clip.image_url || clip.price || clip.url)) {
+      return clip;
+    }
+
+    return null;
+  };
+
+  const handleReject = (group, platform) => {
+    const key = overrideKey(group.image, platform);
+    setOverrides((prev) => ({ ...prev, [key]: { status: "rejected" } }));
+  };
+
+  const handleOverrideInput = (group, platform, value) => {
+    const key = overrideKey(group.image, platform);
+    setOverrideInputs((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleOverrideSubmit = async (group, platform) => {
+    const key = overrideKey(group.image, platform);
+    const url = (overrideInputs[key] || "").trim();
+    if (!url) {
+      return;
+    }
+
+    try {
+      setError("");
+      const product = await fetchProductFromUrl(platform, url);
+      setOverrides((prev) => ({
+        ...prev,
+        [key]: { status: "manual", item: product }
+      }));
+    } catch (err) {
+      setError("Failed to fetch product from link.");
     }
   };
 
   const handleExport = () => {
-    const rows = [];
+    const rows = [
+      [
+        "Item name",
+        "Amazon price",
+        "Myntra price",
+        "Tata price",
+        "",
+        "Amazon link",
+        "Myntra link",
+        "Tata link"
+      ]
+    ];
+
     results.forEach((group) => {
-      const byPlatform = (group.listings || []).reduce((acc, item) => {
-        acc[item.platform] = item;
-        return acc;
-      }, {});
+      const resolved = PLATFORM_ORDER.map((platform) => resolveListing(group, platform));
+      const displayItems = PLATFORM_ORDER.map((platform, idx) => pickDisplayItem(group, platform, resolved[idx]));
+      const amazonEntry = resolved[0];
+      const amazonItem = displayItems[0];
+      const amazonName = amazonEntry.status === "rejected"
+        ? "Rejected"
+        : amazonItem?.product_name || amazonItem?.name || "Not Found";
 
-      PLATFORM_ORDER.forEach((platform) => {
-        const entry = byPlatform[platform];
-        rows.push({
-          Image: group.image,
-          Source: "marketplace_google_lens",
-          Platform: platform,
-          ProductName: entry?.product_name || "Not Found",
-          Price: entry?.price || "Not Found",
-          Url: entry?.url || "",
-          SimilarityScore: entry?.similarity_score ?? "",
-          Confidence: getConfidence(entry?.similarity_score),
-          ValidationStatus: group.status || "",
-          PriceFlag: Boolean(entry?.price_flag),
-          SimilarityFlag: Boolean(entry?.similarity_flag)
-        });
-      });
+      const priceValue = (entry, item) => {
+        if (entry.status === "rejected") return "Rejected";
+        return item?.price || "Not Found";
+      };
 
-      const columbiaMatches = group.columbia_matches || {};
-      PLATFORM_ORDER.forEach((platform) => {
-        const match = columbiaMatches[platform];
-        if (!match) return;
-        rows.push({
-          Image: group.image,
-          Source: "fashionclip_columbia_data",
-          Platform: platform,
-          ProductName: match.name || "",
-          Price: match.price || "",
-          Url: match.url || "",
-          SimilarityScore: match.score ?? "",
-          Confidence: getConfidence(match.score),
-          ValidationStatus: group.status || "",
-          PriceFlag: "",
-          SimilarityFlag: ""
-        });
-      });
+      const linkValue = (entry, item) => {
+        if (entry.status === "rejected") return "";
+        return item?.url || "";
+      };
+
+      rows.push([
+        amazonName,
+        priceValue(resolved[0], displayItems[0]),
+        priceValue(resolved[1], displayItems[1]),
+        priceValue(resolved[2], displayItems[2]),
+        "",
+        linkValue(resolved[0], displayItems[0]),
+        linkValue(resolved[1], displayItems[1]),
+        linkValue(resolved[2], displayItems[2])
+      ]);
     });
 
-    const worksheet = XLSX.utils.json_to_sheet(rows);
+    const worksheet = XLSX.utils.aoa_to_sheet(rows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Results");
     XLSX.writeFile(workbook, "columbia-visual-search-results.xlsx");
@@ -487,8 +545,7 @@ function AccurateSearchWorkspace() {
         </div>
       </div>
 
-      <div className="workspace-grid">
-        <section className="space-y-5">
+      <div className="space-y-5">
           <div className="panel p-5 sm:p-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
@@ -575,30 +632,14 @@ function AccurateSearchWorkspace() {
                 <button type="button" onClick={handleSearch} disabled={loading} className="primary-button disabled:cursor-not-allowed disabled:opacity-60">
                   {loading ? "Searching..." : "Start Marketplace Scrape"}
                 </button>
+                <div className="inline-progress-ring" style={{ "--progress": `${progressPercent}%` }}>
+                  <span>{loading ? `${progressPercent}%` : ""}</span>
+                </div>
               </div>
             </div>
             {profileStatus && <p className="mt-4 text-xs text-slate-500 dark:text-white/45">{profileStatus}</p>}
             {error && <p className="mt-4 rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-500">{error}</p>}
           </div>
-        </section>
-
-        <aside className="space-y-5 xl:sticky xl:top-24 xl:self-start">
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
-            <MetricCard label="Queued Images" value={String(files.length)} meta={loading ? "Processing" : "Ready"} />
-            <MetricCard label="CLIP Matches" value={String(totalClipMatches)} meta="Primary intelligence" />
-            <MetricCard label="Google Lens" value={useGoogleLens ? "On" : "Off"} meta="External matching" />
-            <MetricCard label="Validation" value={`${results.filter((item) => item.status !== "flagged").length}/${results.length || 0}`} meta="Accepted groups" />
-          </div>
-          <div className="panel p-5">
-            <h3 className="font-semibold">AI insights</h3>
-            <div className="mt-4 space-y-3 text-sm text-slate-500 dark:text-white/48">
-              <p>FashionCLIP is prioritized for similarity ranking and Columbia data validation.</p>
-              <p>{useGoogleLens ? `External marketplace discovery will run${showGoogleProgress ? " with visible Google progress." : " headlessly."}` : "Google Lens is disabled, so the run stays focused on CLIP validation."}</p>
-            </div>
-          </div>
-
-            
-        </aside>
       </div>
 
       {/* ─── RESULTS SECTION — always grouped by image, no tabs ─────────── */}
@@ -630,6 +671,11 @@ function AccurateSearchWorkspace() {
                 preview={previewLookup[group.image]}
                 groupIndex={groupIndex}
                 totalGroups={results.length}
+                resolveListing={resolveListing}
+                onReject={handleReject}
+                onOverrideInput={handleOverrideInput}
+                onOverrideSubmit={handleOverrideSubmit}
+                overrideInputs={overrideInputs}
               />
             ))}
             <UpcomingIntegrations />
@@ -637,16 +683,6 @@ function AccurateSearchWorkspace() {
         )}
       </section>
 
-      {modalOpen && (
-        <WorkflowModal
-          files={files}
-          previews={previews}
-          progressPercent={progressPercent}
-          activeStep={activeStep}
-          doneCount={doneCount}
-          useGoogleLens={useGoogleLens}
-        />
-      )}
     </section>
   );
 }
@@ -654,7 +690,17 @@ function AccurateSearchWorkspace() {
 // ─── IMAGE RESULT GROUP ───────────────────────────────────────────────────────
 // One block per uploaded image: header + marketplace columns + CLIP row
 
-function ImageResultGroup({ group, preview, groupIndex, totalGroups }) {
+function ImageResultGroup({
+  group,
+  preview,
+  groupIndex,
+  totalGroups,
+  resolveListing,
+  onReject,
+  onOverrideInput,
+  onOverrideSubmit,
+  overrideInputs
+}) {
   const columbiaMatches = group.columbia_matches || {};
   const listings = group.listings || [];
 
@@ -662,7 +708,8 @@ function ImageResultGroup({ group, preview, groupIndex, totalGroups }) {
   const platformData = PLATFORM_ORDER.map((platform) => {
     const clip = columbiaMatches[platform];
     const marketplace = listings.find((l) => l.platform === platform);
-    return { platform, clip, marketplace };
+    const resolved = resolveListing(group, platform);
+    return { platform, clip, marketplace, resolved };
   });
 
   // Find best similarity score across all sources for this image
@@ -679,12 +726,18 @@ function ImageResultGroup({ group, preview, groupIndex, totalGroups }) {
       )?.platform
     : null;
 
-  const totalMatches = platformData.filter(({ clip, marketplace }) => clip || marketplace?.url).length;
+  const totalMatches = platformData.filter(({ clip, marketplace, resolved }) =>
+    clip || marketplace?.url || resolved?.status === "manual"
+  ).length;
   const validationLabel = formatStatus(group.status);
   const validationColor =
     group.status === "flagged" ? "text-red-500" :
     group.status === "medium" ? "text-amber-500" :
     "text-emerald-500";
+  const platformStatusMap = platformData.reduce((acc, item) => {
+    acc[item.platform] = item.resolved?.status || "empty";
+    return acc;
+  }, {});
 
   return (
     <div
@@ -737,7 +790,7 @@ function ImageResultGroup({ group, preview, groupIndex, totalGroups }) {
             {PLATFORM_ORDER.map((platform) => (
               <span
                 key={platform}
-                className={`platform-status-pill ${platformData.find(p => p.platform === platform)?.clip || platformData.find(p => p.platform === platform)?.marketplace?.url ? "is-active" : "is-empty"}`}
+                className={`platform-status-pill ${platformStatusMap[platform] !== "empty" && platformStatusMap[platform] !== "rejected" ? "is-active" : "is-empty"}`}
               >
                 {platform}
               </span>
@@ -748,15 +801,21 @@ function ImageResultGroup({ group, preview, groupIndex, totalGroups }) {
 
       {/* ── Per-platform cards ───────────────────────────────────────────── */}
       <div className="platform-cards-grid">
-        {platformData.map(({ platform, clip, marketplace }, cardIndex) => (
+        {platformData.map(({ platform, clip, marketplace, resolved }, cardIndex) => (
           <PlatformMatchCard
             key={platform}
             platform={platform}
             clip={clip}
             marketplace={marketplace}
+            resolved={resolved}
             isBest={platform === bestPlatform}
             groupStatus={group.status}
             cardIndex={cardIndex}
+            group={group}
+            onReject={onReject}
+            onOverrideInput={onOverrideInput}
+            onOverrideSubmit={onOverrideSubmit}
+            overrideInputs={overrideInputs}
           />
         ))}
       </div>
@@ -767,95 +826,127 @@ function ImageResultGroup({ group, preview, groupIndex, totalGroups }) {
 // ─── PLATFORM MATCH CARD ─────────────────────────────────────────────────────
 // Shows CLIP + marketplace data for one platform within one image group
 
-function PlatformMatchCard({ platform, clip, marketplace, isBest, groupStatus, cardIndex }) {
+function PlatformMatchCard({
+  platform,
+  clip,
+  marketplace,
+  resolved,
+  isBest,
+  groupStatus,
+  cardIndex,
+  group,
+  onReject,
+  onOverrideInput,
+  onOverrideSubmit,
+  overrideInputs
+}) {
+  const isRejected = resolved?.status === "rejected";
+  const isManual = resolved?.status === "manual";
+  const resolvedItem = resolved?.item || null;
+  const hasResolved = resolved?.status === "manual" || resolved?.status === "marketplace";
+
   const hasClip = Boolean(clip);
   const hasMarketplace = Boolean(marketplace?.url);
-  const isEmpty = !hasClip && !hasMarketplace;
+  
+  let displayItem = null;
+  if (hasResolved) {
+    displayItem = resolvedItem;
+  } else if (clip && (clip.name || clip.image_url || clip.price || clip.url)) {
+    displayItem = clip;
+  }
+  
+  const isEmpty = isRejected || !displayItem;
 
   const clipScore = clip?.score;
   const marketplaceScore = marketplace?.similarity_score;
   const displayScore = clipScore ?? marketplaceScore;
   const confidence = getConfidence(displayScore);
 
-  const title = clip?.name || marketplace?.product_name || null;
-  const price = clip?.price || marketplace?.price || null;
-  const imageUrl = clip?.image_url || marketplace?.image_url || null;
-  const productUrl = clip?.url || marketplace?.url || null;
+  const title = displayItem?.product_name || displayItem?.name || displayItem?.title || null;
+  const price = displayItem?.price || displayItem?.offer_price || displayItem?.selling_price || null;
+  const imageUrl = displayItem?.image_url || displayItem?.image || displayItem?.thumbnail || null;
+  const productUrl = displayItem?.url || displayItem?.link || null;
+  const inputKey = `${group.image}::${platform}`;
 
   return (
     <article
       className={`platform-card ${isBest ? "is-best-match" : ""} ${isEmpty ? "is-empty" : ""}`}
       style={{ animationDelay: `${cardIndex * 60}ms` }}
     >
-      {/* Best match badge */}
       {isBest && (
         <div className="best-match-badge">
           ★ Best Match
         </div>
       )}
 
-      {/* Platform label */}
-      <div className="flex items-center justify-between gap-2 mb-4">
+      <div className="platform-card-header">
         <span className="market-pill">{platform}</span>
         {!isEmpty && (
           <span className={`confidence ${confidence.toLowerCase()}`}>{confidence}</span>
+        )}
+        {!isRejected && (
+          <button type="button" className="card-dismiss" onClick={() => onReject(group, platform)} aria-label="Reject item">
+            ×
+          </button>
         )}
       </div>
 
       {isEmpty ? (
         <div className="empty-platform-state">
-          <p className="text-sm text-slate-400 dark:text-white/30">No match found</p>
+          <p className="text-sm text-slate-400 dark:text-white/30">Slot empty — add a product link</p>
+          <div className="replace-link">
+            <input
+              type="url"
+              placeholder="Paste product link"
+              value={overrideInputs[inputKey] || ""}
+              onChange={(event) => onOverrideInput(group, platform, event.target.value)}
+            />
+            <button type="button" onClick={() => onOverrideSubmit(group, platform)}>
+              Fetch
+            </button>
+          </div>
         </div>
       ) : (
-        <>
-          {/* Product image */}
+        <div className="platform-card-content">
           {imageUrl && (
             <div className="platform-card-image-wrap">
               <img src={imageUrl} alt={title || platform} className="platform-card-image" />
             </div>
           )}
 
-          {/* Title */}
-          {title && (
-            <h4 className="mt-3 line-clamp-2 text-sm font-semibold leading-5">{title}</h4>
-          )}
+          <div className="platform-card-body">
+            {title && <h4 className="line-clamp-2 text-sm font-semibold leading-5">{title}</h4>}
+            {price && <p className="mt-2 text-sm font-medium text-cyan-600 dark:text-cyan-300">{price}</p>}
 
-          {/* Price */}
-          {price && (
-            <p className="mt-2 text-sm font-medium text-cyan-600 dark:text-cyan-300">{price}</p>
-          )}
+            <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+              {hasClip && clipScore != null && (
+                <ScoreTile label="CLIP Score" value={`${(clipScore * 100).toFixed(1)}%`} />
+              )}
+              {hasMarketplace && marketplaceScore != null && (
+                <ScoreTile label="Marketplace" value={`${(marketplaceScore * 100).toFixed(1)}%`} />
+              )}
+              <ScoreTile label="Validation" value={formatStatus(groupStatus)} />
+              <ScoreTile
+                label="Sources"
+                value={[hasClip && "CLIP", hasMarketplace && "Lens", isManual && "Manual"].filter(Boolean).join(" + ")}
+              />
+            </div>
 
-          {/* Score tiles */}
-          <div className="mt-4 grid grid-cols-2 gap-2 text-xs">
-            {hasClip && clipScore != null && (
-              <ScoreTile label="CLIP Score" value={`${(clipScore * 100).toFixed(1)}%`} />
+            {(marketplace?.price_flag || marketplace?.similarity_flag) && (
+              <p className="mt-3 text-xs text-amber-500">⚠ Needs review</p>
             )}
-            {hasMarketplace && marketplaceScore != null && (
-              <ScoreTile label="Marketplace" value={`${(marketplaceScore * 100).toFixed(1)}%`} />
-            )}
-            <ScoreTile label="Validation" value={formatStatus(groupStatus)} />
-            <ScoreTile
-              label="Sources"
-              value={[hasClip && "CLIP", hasMarketplace && "Lens"].filter(Boolean).join(" + ")}
-            />
+
+            <div className="mt-4">
+              {productUrl ? (
+                <a href={productUrl} target="_blank" rel="noreferrer" className="link-button w-full text-center block">
+                  Open product ↗
+                </a>
+              ) : (
+                <span className="link-button is-disabled w-full text-center block">No link</span>
+              )}
+            </div>
           </div>
-
-          {/* Flags */}
-          {(marketplace?.price_flag || marketplace?.similarity_flag) && (
-            <p className="mt-3 text-xs text-amber-500">⚠ Needs review</p>
-          )}
-
-          {/* Link */}
-          <div className="mt-4">
-            {productUrl ? (
-              <a href={productUrl} target="_blank" rel="noreferrer" className="link-button w-full text-center block">
-                Open product ↗
-              </a>
-            ) : (
-              <span className="link-button is-disabled w-full text-center block">No link</span>
-            )}
-          </div>
-        </>
+        </div>
       )}
     </article>
   );
@@ -900,98 +991,50 @@ function UpcomingIntegrations() {
   );
 }
 
-// ─── WORKFLOW MODAL ────────────────────────────────────────────────────────────
-
-function WorkflowModal({ files, previews, progressPercent, activeStep, doneCount, useGoogleLens }) {
-  const currentPreview = previews[Math.min(doneCount, Math.max(0, previews.length - 1))];
-  return (
-    <div className="modal-backdrop">
-      <div className="workflow-modal">
-        <div className="flex items-start justify-between gap-5">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.32em] text-cyan-300">AI workflow</p>
-            <h2 className="mt-2 text-2xl font-semibold">Processing marketplace intelligence</h2>
-          </div>
-          <div className="progress-ring" style={{ "--progress": `${progressPercent}%` }}>
-            <span>{progressPercent}%</span>
-          </div>
-        </div>
-        <div className="mt-6 flex gap-4">
-          {currentPreview && <img src={currentPreview.url} alt={currentPreview.name} className="h-24 w-24 rounded-3xl object-cover" />}
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-semibold">{currentPreview?.name || "Preparing upload queue"}</p>
-            <p className="mt-1 text-sm text-white/50">{doneCount}/{files.length} uploads complete</p>
-            <div className="mt-4 h-2 overflow-hidden rounded-full bg-white/10">
-              <div className="h-full rounded-full bg-cyan-300 transition-all duration-500" style={{ width: `${progressPercent}%` }} />
-            </div>
-          </div>
-        </div>
-        <div className="mt-6 grid gap-2">
-          {WORKFLOW_STEPS.map((step, index) => (
-            <div key={step} className={`workflow-step ${index <= activeStep ? "is-active" : ""}`}>
-              <span>{index + 1}</span>
-              <p>{step}</p>
-            </div>
-          ))}
-        </div>
-        <p className="mt-5 text-sm text-white/55">
-          {useGoogleLens
-            ? "FashionCLIP is ranking similarity while Google Lens gathers external candidates."
-            : "FashionCLIP is ranking similarity with Google Lens intentionally disabled."}
-        </p>
-      </div>
-    </div>
-  );
-}
-
 // ─── IMPROVE DATASET PAGE ──────────────────────────────────────────────────────
 
 function ImproveDatasetPage() {
-  const [amazonStatus, setAmazonStatus] = useState("");
-  const [myntraStatus, setMyntraStatus] = useState("");
-  const [tatacliqStatus, setTatacliqStatus] = useState("");
-  const [platformStatus, setPlatformStatus] = useState({});
+  const navigate = useNavigate();
+  const [indexFiles, setIndexFiles] = useState({});
   const [uploadStatus, setUploadStatus] = useState({});
 
   useEffect(() => {
     let active = true;
-    const loadStatus = async () => {
+    const loadFiles = async () => {
       try {
-        const response = await fetchScraperStatus(120);
+        const response = await fetchIndexFiles();
         if (active) {
-          setPlatformStatus(response?.platforms || {});
+          setIndexFiles(response?.files || {});
         }
       } catch (err) {
         if (active) {
-          setPlatformStatus({});
+          setIndexFiles({});
         }
       }
     };
-    loadStatus();
-    const timer = setInterval(loadStatus, 5000);
+    loadFiles();
+    const timer = setInterval(loadFiles, 6000);
     return () => {
       active = false;
       clearInterval(timer);
     };
   }, []);
 
-  const handleUpload = async (platform, fileType, file) => {
+  const handleUpload = async (platform, file) => {
     if (!file) return;
-    setUploadStatus((prev) => ({ ...prev, [`${platform}-${fileType}`]: "Uploading..." }));
+    setUploadStatus((prev) => ({ ...prev, [platform]: "Uploading..." }));
     try {
-      await uploadIndexFile(platform, fileType, file);
-      setUploadStatus((prev) => ({ ...prev, [`${platform}-${fileType}`]: "Uploaded" }));
+      await uploadIndexFile(platform, "index", file);
+      setUploadStatus((prev) => ({ ...prev, [platform]: "Uploaded" }));
     } catch (err) {
-      setUploadStatus((prev) => ({ ...prev, [`${platform}-${fileType}`]: "Upload failed" }));
+      setUploadStatus((prev) => ({ ...prev, [platform]: "Upload failed" }));
     }
   };
 
-  // AJIO is now rendered as upcoming-only; active scrapers are Amazon, Myntra, TataCliq
   const cards = [
-    { platform: "amazon", label: "Amazon", status: amazonStatus, setStatus: setAmazonStatus, startFn: startAmazonScrape, live: platformStatus.amazon || {} },
-    { platform: "myntra", label: "Myntra", status: myntraStatus, setStatus: setMyntraStatus, startFn: startMyntraScrape, live: platformStatus.myntra || {} },
-    { platform: "tatacliq", label: "Tata Cliq", status: tatacliqStatus, setStatus: setTatacliqStatus, startFn: startTatacliqScrape, live: platformStatus.tatacliq || {} },
-    { platform: "ajio", label: "AJIO", upcoming: true, live: {} }
+    { platform: "amazon", label: "Amazon" },
+    { platform: "myntra", label: "Myntra" },
+    { platform: "tatacliq", label: "Tata Cliq" }
   ];
 
   return (
@@ -1000,18 +1043,15 @@ function ImproveDatasetPage() {
         <p className="text-xs font-semibold uppercase tracking-[0.32em] text-cyan-600 dark:text-cyan-300">Dataset operations</p>
         <h1 className="mt-3 text-4xl font-semibold tracking-tight">Improve dataset coverage</h1>
       </div>
-      <div className="grid gap-5 lg:grid-cols-4">
+      <div className="grid gap-5 lg:grid-cols-3">
         {cards.map((card) => (
           <DatasetCard
             key={card.platform}
             platform={card.platform}
             label={card.label}
-            status={card.status}
-            live={card.live}
-            setStatus={card.setStatus}
-            startFn={card.startFn}
-            upcoming={card.upcoming}
-            uploadStatus={uploadStatus}
+            indexFile={indexFiles?.[card.platform]?.index}
+            uploadStatus={uploadStatus[card.platform]}
+            onStart={() => navigate(`/improve/${card.platform}`)}
             onUpload={handleUpload}
           />
         ))}
@@ -1020,60 +1060,213 @@ function ImproveDatasetPage() {
   );
 }
 
-function DatasetCard({ platform, label, status, live, setStatus, startFn, upcoming, uploadStatus, onUpload }) {
-  const handleStart = async () => {
-    if (upcoming) return;
+function DatasetCard({ platform, label, indexFile, uploadStatus, onStart, onUpload }) {
+  return (
+    <article className="panel p-5 sm:p-6">
+      <div>
+        <p className="text-xs uppercase tracking-[0.3em] text-slate-500 dark:text-white/45">{label}</p>
+        <h2 className="mt-3 text-2xl font-semibold">{label}</h2>
+      </div>
+      <button type="button" onClick={onStart} className="primary-button mt-5 w-full">
+        Start Scraping
+      </button>
+      <div className="mt-5">
+        <IndexFileBox
+          platform={platform}
+          indexFile={indexFile}
+          uploadStatus={uploadStatus}
+          onUpload={onUpload}
+        />
+      </div>
+    </article>
+  );
+}
+
+function PlatformDatasetPage() {
+  const { platform } = useParams();
+  const normalized = (platform || "").toLowerCase();
+  const labelMap = {
+    amazon: "Amazon",
+    myntra: "Myntra",
+    tatacliq: "Tata Cliq"
+  };
+  const label = labelMap[normalized] || "Platform";
+
+  if (!labelMap[normalized]) {
+    return (
+      <section className="mx-auto max-w-[1600px] px-4 py-8 sm:px-6 xl:px-8">
+        <div className="panel p-6">
+          <h1 className="text-2xl font-semibold">Unknown platform</h1>
+          <p className="mt-2 text-sm text-slate-500 dark:text-white/45">Select Amazon, Myntra, or Tata Cliq.</p>
+        </div>
+      </section>
+    );
+  }
+
+  const [indexFiles, setIndexFiles] = useState({});
+  const [status, setStatus] = useState("");
+  const [indexStatus, setIndexStatus] = useState("");
+  const [uploadStatus, setUploadStatus] = useState("");
+  const [showBrowser, setShowBrowser] = useState(false);
+  const [concurrency, setConcurrency] = useState(normalized === "myntra" ? 4 : 1);
+
+  useEffect(() => {
+    let active = true;
+    const loadFiles = async () => {
+      try {
+        const response = await fetchIndexFiles();
+        if (active) {
+          setIndexFiles(response?.files || {});
+        }
+      } catch (err) {
+        if (active) {
+          setIndexFiles({});
+        }
+      }
+    };
+    loadFiles();
+    const timer = setInterval(loadFiles, 6000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  const handleScrape = async () => {
+    const headless = !showBrowser;
     setStatus("Starting...");
     try {
-      const response = await startFn();
-      setStatus(response?.status === "already_running" ? `${label} scraper already running` : `${label} scraper started`);
+      const params = { headless, concurrency };
+      if (normalized === "amazon") {
+        const response = await startAmazonScrapeWithParams(params);
+        setStatus(response?.status === "already_running" ? `${label} scraper already running` : `${label} scraper started`);
+      } else if (normalized === "myntra") {
+        const response = await startMyntraScrapeWithParams(params);
+        setStatus(response?.status === "already_running" ? `${label} scraper already running` : `${label} scraper started`);
+      } else if (normalized === "tatacliq") {
+        const response = await startTatacliqScrapeWithParams({ headless });
+        setStatus(response?.status === "already_running" ? `${label} scraper already running` : `${label} scraper started`);
+      }
     } catch (err) {
       setStatus(`Failed to start ${label} scraper`);
     }
   };
 
+  const handleBuildIndex = async () => {
+    setIndexStatus("Building index...");
+    try {
+      const response = await buildIndex(normalized);
+      setIndexStatus(response?.status === "already_running" ? "Indexer already running" : "Index build started");
+    } catch (err) {
+      setIndexStatus("Failed to start index build");
+    }
+  };
+
+  const handleUpload = async (file) => {
+    if (!file) return;
+    setUploadStatus("Uploading...");
+    try {
+      await uploadIndexFile(normalized, "index", file);
+      setUploadStatus("Uploaded");
+    } catch (err) {
+      setUploadStatus("Upload failed");
+    }
+  };
+
+  const indexFile = indexFiles?.[normalized]?.index;
+  const showConcurrency = normalized === "amazon" || normalized === "myntra";
+
   return (
-    <article className={`panel p-5 sm:p-6 ${upcoming ? "upcoming-card" : ""}`}>
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <p className="text-xs uppercase tracking-[0.3em] text-slate-500 dark:text-white/45">{label}</p>
-          <h2 className="mt-3 text-2xl font-semibold">{upcoming ? "Upcoming" : "Active"}</h2>
-        </div>
-        <span className="status-pill">{upcoming ? "Planned" : live.scraper_running ? "Running" : "Idle"}</span>
+    <section className="mx-auto max-w-[1600px] px-4 py-8 sm:px-6 xl:px-8">
+      <div className="mb-6">
+        <p className="text-xs font-semibold uppercase tracking-[0.32em] text-cyan-600 dark:text-cyan-300">{label} controls</p>
+        <h1 className="mt-3 text-4xl font-semibold tracking-tight">{label} dataset operations</h1>
       </div>
-      {upcoming ? (
-        <p className="mt-5 text-sm leading-6 text-slate-500 dark:text-white/48">
-          {label} dataset scraping is planned for a future release. Integration is not yet active.
-        </p>
-      ) : (
-        <>
-          <div className="mt-5 grid grid-cols-2 gap-3 text-sm">
-            <AnalyticsTile label="Indexed" value={`${live.indexed_count || 0}/${live.products_count || 0}`} />
-            <AnalyticsTile label="Indexer" value={live.indexer_active ? "Active" : "Idle"} />
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <article className="panel p-5 sm:p-6">
+          <h2 className="text-2xl font-semibold">Start scraping</h2>
+          <p className="mt-2 text-sm text-slate-500 dark:text-white/45">Scrape new products using the platform crawler.</p>
+
+          <div className="mt-5 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setShowBrowser((prev) => !prev)}
+              className={`lens-toggle ${showBrowser ? "is-on" : ""}`}
+              aria-pressed={showBrowser}
+            >
+              <span className="toggle-track"><span className="toggle-knob" /></span>
+              <span>
+                <span className="block text-sm font-semibold">Show browser progress</span>
+                <span className="block text-xs opacity-60">Disable headless mode</span>
+              </span>
+            </button>
+
+            {showConcurrency && (
+              <label className="flex items-center gap-3 rounded-full border border-slate-950/10 bg-white/70 px-4 py-2 text-sm font-semibold text-slate-600 dark:border-white/10 dark:bg-white/[0.05] dark:text-white/70">
+                Browsers
+                <input
+                  type="number"
+                  min="1"
+                  max="10"
+                  value={concurrency}
+                  onChange={(event) => setConcurrency(Number(event.target.value || 1))}
+                  className="w-16 rounded-full border border-slate-950/15 bg-white/70 px-2 py-1 text-center text-slate-900"
+                />
+              </label>
+            )}
           </div>
-          <button type="button" onClick={handleStart} className="primary-button mt-5 w-full">
-            Start {label} Scraper
+
+          <button type="button" onClick={handleScrape} className="primary-button mt-5 w-full">
+            Start {label} scraping
           </button>
           {status && <p className="mt-3 text-xs text-slate-500 dark:text-white/45">{status}</p>}
-          <div className="mt-5 flex flex-wrap gap-3 text-xs">
-            <a className="text-cyan-600 dark:text-cyan-300" href={getIndexFileUrl(platform, "index")}>Download index</a>
-            <a className="text-cyan-600 dark:text-cyan-300" href={getIndexFileUrl(platform, "metadata")}>Download metadata</a>
+        </article>
+
+        <article className="panel p-5 sm:p-6">
+          <h2 className="text-2xl font-semibold">Build index</h2>
+          <p className="mt-2 text-sm text-slate-500 dark:text-white/45">Generate the FAISS index and metadata for this dataset.</p>
+
+          <button type="button" onClick={handleBuildIndex} className="primary-button mt-5 w-full">
+            Build index
+          </button>
+          {indexStatus && <p className="mt-3 text-xs text-slate-500 dark:text-white/45">{indexStatus}</p>}
+
+          <div className="mt-5">
+            <IndexFileBox
+              platform={normalized}
+              indexFile={indexFile}
+              uploadStatus={uploadStatus}
+              onUpload={(_, file) => handleUpload(file)}
+            />
           </div>
-          <div className="mt-4 space-y-3 text-xs text-slate-500 dark:text-white/48">
-            <label className="block">
-              <span>Upload index</span>
-              <input className="mt-2 w-full" type="file" onChange={(event) => onUpload(platform, "index", event.target.files?.[0])} />
-              <span>{uploadStatus[`${platform}-index`]}</span>
-            </label>
-            <label className="block">
-              <span>Upload metadata</span>
-              <input className="mt-2 w-full" type="file" onChange={(event) => onUpload(platform, "metadata", event.target.files?.[0])} />
-              <span>{uploadStatus[`${platform}-metadata`]}</span>
-            </label>
-          </div>
-        </>
+        </article>
+      </div>
+    </section>
+  );
+}
+
+function IndexFileBox({ platform, indexFile, uploadStatus, onUpload }) {
+  const filePath = indexFile?.path || "";
+  const fileName = filePath.split(/[/\\]/).pop();
+  const exists = Boolean(indexFile?.exists);
+
+  return (
+    <div className="index-file-box">
+      <p className="text-xs uppercase tracking-[0.26em] text-slate-500 dark:text-white/45">Index file</p>
+      <label className="index-file-slot">
+        <span>{exists ? fileName : "No index file"}</span>
+        <input type="file" className="hidden" onChange={(event) => onUpload(platform, event.target.files?.[0])} />
+      </label>
+      {uploadStatus && <p className="mt-2 text-xs text-slate-500 dark:text-white/45">{uploadStatus}</p>}
+      {exists ? (
+        <a className="link-button mt-4 w-full text-center block" href={getIndexFileUrl(platform, "index")}>
+          Download index
+        </a>
+      ) : (
+        <span className="link-button is-disabled mt-4 w-full text-center block">Download index</span>
       )}
-    </article>
+    </div>
   );
 }
 
@@ -1292,6 +1485,7 @@ export default function App() {
           <Route path="/accurate-search" element={<AccurateSearchWorkspace />} />
           <Route path="/workspace" element={<AccurateSearchWorkspace />} />
           <Route path="/improve" element={<ImproveDatasetPage />} />
+          <Route path="/improve/:platform" element={<PlatformDatasetPage />} />
         </Routes>
       </AppShell>
     </BrowserRouter>

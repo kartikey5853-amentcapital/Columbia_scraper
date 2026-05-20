@@ -93,7 +93,7 @@ def first_value(obj: dict, keys: list[str]) -> Any:
 
 
 def product_key(product: dict) -> str | None:
-    return product.get("product_id") or product.get("url") or product.get("name")
+    return product.get("product_id") or extract_product_id(product.get("url")) or product.get("url") or product.get("name")
 
 
 def load_existing_products(output_path: Path) -> list[dict]:
@@ -103,18 +103,53 @@ def load_existing_products(output_path: Path) -> list[dict]:
     return []
 
 
+def has_good_image_url(value: Any) -> bool:
+    url = clean_text(value)
+    if not url:
+        return False
+
+    lowered = url.lower()
+    return not (
+        lowered.startswith("data:")
+        or lowered.endswith(".svg")
+        or "placeholder" in lowered
+        or "blank" in lowered
+        or "transparent" in lowered
+    )
+
+
+def merge_product_record(existing: dict, incoming: dict) -> dict:
+    merged = dict(existing)
+
+    for key, value in incoming.items():
+        if key == "image_url":
+            if has_good_image_url(value) and not has_good_image_url(merged.get("image_url")):
+                merged[key] = value
+            continue
+
+        if value not in (None, "") and merged.get(key) in (None, ""):
+            merged[key] = value
+
+    return merged
+
+
 def merge_products(existing: list[dict], incoming: list[dict]) -> list[dict]:
-    combined = []
-    seen = set()
+    combined_by_key = {}
+    order = []
 
     for product in existing + incoming:
         key = product_key(product)
-        if not key or key in seen:
+        if not key:
             continue
-        seen.add(key)
-        combined.append(product)
 
-    return combined
+        if key in combined_by_key:
+            combined_by_key[key] = merge_product_record(combined_by_key[key], product)
+            continue
+
+        order.append(key)
+        combined_by_key[key] = product
+
+    return [combined_by_key[key] for key in order]
 
 
 def checkpoint_save(output_path: Path, incoming: list[dict], pending: int, checkpoint_size: int, force: bool = False) -> int:
@@ -397,44 +432,54 @@ async def count_product_links(page) -> int:
 
 
 async def click_load_more_if_real(page) -> bool:
-    labels = ["Load More", "Show More", "View More", "MORE"]
+    clicked_label = await page.evaluate(
+        r"""() => {
+            const textOf = (node) => (node?.innerText || node?.textContent || '').replace(/\s+/g, ' ').trim();
+            const looksLikeLoadMore = (text) => /^(show|load|view)\s+more(?:\s+products?)?$/i.test(text) || /^more$/i.test(text);
+            const candidates = [];
 
-    for label in labels:
-        try:
-            button = page.locator(f"button:has-text('{label}'), div[role='button']:has-text('{label}')").last
-            if not await button.is_visible(timeout=800):
-                continue
+            for (const raw of document.querySelectorAll('button, a, [role="button"], div, span')) {
+                const el = raw.closest('button, a, [role="button"]') || raw;
+                const text = textOf(el);
+                if (!looksLikeLoadMore(text)) continue;
 
-            box = await button.bounding_box()
-            if not box:
-                continue
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(el.className || '');
+                const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
 
-            # Avoid clicking header/dropdown "show more" controls.
-            if box["y"] < 250:
-                continue
+                if (!visible || disabled) continue;
 
-            await button.scroll_into_view_if_needed()
-            await button.click(timeout=2500)
-            await page.wait_for_timeout(2000)
-            print(f"\n  Clicked '{label}'")
-            return True
+                // Avoid header, menu, or filter "show more" controls. The product-grid button sits lower on the page.
+                if (rect.top + window.scrollY < 250) continue;
 
-        except Exception:
-            continue
+                candidates.push({ el, text, y: rect.top + window.scrollY });
+            }
 
-    return False
+            const candidate = candidates.sort((a, b) => b.y - a.y)[0];
+            if (!candidate) return null;
+
+            candidate.el.scrollIntoView({ block: 'center', inline: 'center' });
+            candidate.el.click();
+            return candidate.text;
+        }"""
+    )
+
+    if not clicked_label:
+        return False
+
+    await page.wait_for_timeout(2200)
+    print(f"\n  Clicked '{clicked_label}'")
+    return True
 
 
-async def scroll_to_load(page, target: int) -> None:
+async def scroll_to_load(page) -> None:
     previous = -1
     stale_rounds = 0
 
-    for round_no in range(80):
+    for round_no in range(240):
         count = await count_product_links(page)
         print(f"  Product links in DOM: {count}", end="\r", flush=True)
-
-        if count >= target:
-            break
 
         if count > previous:
             previous = count
@@ -442,16 +487,34 @@ async def scroll_to_load(page, target: int) -> None:
         else:
             stale_rounds += 1
 
-        if stale_rounds >= 3:
-            clicked = await click_load_more_if_real(page)
-            if clicked:
-                stale_rounds = 0
-                continue
+        clicked = await click_load_more_if_real(page)
+        if clicked:
+            try:
+                await page.wait_for_function(
+                    """(before) => {
+                        const links = [...document.querySelectorAll('a[href*="/p-"]')];
+                        return new Set(links.map(a => new URL(a.href, location.origin).href)).size > before;
+                    }""",
+                    arg=count,
+                    timeout=12_000,
+                )
+            except PlaywrightTimeoutError:
+                pass
 
-        if stale_rounds >= 8:
+            stale_rounds = 0
+            continue
+
+        if stale_rounds >= 10:
             break
 
-        await page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 700))")
+        await page.evaluate(
+            """() => {
+                window.scrollBy(0, Math.max(window.innerHeight * 0.9, 800));
+                if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 5) {
+                    window.scrollTo(0, document.body.scrollHeight);
+                }
+            }"""
+        )
         await page.wait_for_timeout(1200)
 
     print()
@@ -467,26 +530,61 @@ async def extract_products_from_dom(page) -> list[dict]:
             }
 
             function bestImage(root) {
+                const normalizeImage = (value) => {
+                    if (!value) return null;
+                    const url = value.trim();
+                    if (
+                        !url ||
+                        url.startsWith('data:') ||
+                        url.endsWith('.svg') ||
+                        /placeholder|blank|transparent/i.test(url)
+                    ) {
+                        return null;
+                    }
+                    return new URL(url, location.origin).href;
+                };
+
                 const imgs = [...root.querySelectorAll('img')];
                 for (const img of imgs) {
-                    const srcset = img.getAttribute('srcset') || '';
+                    const srcset =
+                        img.getAttribute('srcset') ||
+                        img.getAttribute('data-srcset') ||
+                        img.getAttribute('data-lazy-srcset') ||
+                        '';
                     if (srcset) {
                         const best = srcset
                             .split(',')
                             .map(s => s.trim().split(/\s+/))
                             .filter(p => p[0])
-                            .sort((a, b) => (parseInt(b[1]) || 0) - (parseInt(a[1]) || 0))[0];
+                            .sort((a, b) => (parseFloat(b[1]) || 0) - (parseFloat(a[1]) || 0))[0];
 
-                        if (best && best[0] && !best[0].startsWith('data:') && !best[0].endsWith('.svg')) {
-                            return new URL(best[0], location.origin).href;
-                        }
+                        const normalized = best && normalizeImage(best[0]);
+                        if (normalized) return normalized;
                     }
 
-                    const src = img.getAttribute('data-src') || img.getAttribute('src');
-                    if (src && !src.startsWith('data:') && !src.endsWith('.svg')) {
-                        return new URL(src, location.origin).href;
+                    for (const attr of [
+                        'currentSrc',
+                        'data-src',
+                        'data-original',
+                        'data-lazy',
+                        'data-lazy-src',
+                        'data-image',
+                        'data-img',
+                        'src'
+                    ]) {
+                        const raw = attr === 'currentSrc' ? img.currentSrc : img.getAttribute(attr);
+                        const normalized = normalizeImage(raw);
+                        if (normalized) return normalized;
                     }
                 }
+
+                for (const node of [root, ...root.querySelectorAll('*')]) {
+                    const background = window.getComputedStyle(node).backgroundImage || '';
+                    const match = background.match(/url\(["']?([^"')]+)["']?\)/i);
+                    const normalized = match && normalizeImage(match[1]);
+                    if (normalized) return normalized;
+                }
+
                 return null;
             }
 
@@ -615,21 +713,21 @@ async def extract_products_from_page_json(page) -> list[dict]:
 
 
 def dedupe_products(products: list[dict], limit: int) -> list[dict]:
-    out = []
-    seen = set()
+    out_by_key = {}
+    order = []
 
     for product in products:
-        key = product.get("url") or product.get("product_id") or product.get("name")
-        if not key or key in seen:
+        key = product_key(product)
+        if not key:
             continue
 
-        seen.add(key)
-        out.append(product)
+        if key in out_by_key:
+            out_by_key[key] = merge_product_record(out_by_key[key], product)
+        else:
+            order.append(key)
+            out_by_key[key] = product
 
-        if len(out) >= limit:
-            break
-
-    return out
+    return [out_by_key[key] for key in order[:limit]]
 
 
 async def scrape(
@@ -729,8 +827,8 @@ async def scrape(
         product_link_count = await count_product_links(page)
         print(f"[i] Initial product links found: {product_link_count}")
 
-        print(f"[4/5] Scrolling to load up to {limit} products ...")
-        await scroll_to_load(page, limit)
+        print("[4/5] Scrolling and clicking show more until all products are loaded ...")
+        await scroll_to_load(page)
 
         print("[5/5] Extracting product data ...")
         dom_products = await extract_products_from_dom(page)

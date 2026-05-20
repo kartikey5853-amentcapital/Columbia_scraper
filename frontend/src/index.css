@@ -483,6 +483,38 @@ input {
   color: rgba(100, 116, 139, 0.8);
 }
 
+.index-file-box {
+  border: 1px dashed rgba(15, 23, 42, 0.18);
+  border-radius: 20px;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.dark .index-file-box {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.index-file-slot {
+  display: grid;
+  place-items: center;
+  min-height: 52px;
+  margin-top: 10px;
+  border-radius: 16px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.7);
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(15, 23, 42, 0.7);
+  cursor: pointer;
+}
+
+.dark .index-file-slot {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.65);
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -715,12 +747,11 @@ input {
   position: relative;
   border: 1px solid rgba(15, 23, 42, 0.08);
   border-radius: 1.25rem;
-  padding: 0.8rem;
+  padding: 0.8rem 1rem 1rem;
   background: rgba(255, 255, 255, 0.75);
   transition: box-shadow 0.2s, border-color 0.2s, transform 0.2s;
   animation: fade-up 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
-  display: flex;
-  flex-direction: column;
+  display: block;
 }
 .platform-card:hover {
   transform: translateY(-2px);
@@ -747,7 +778,65 @@ input {
 /* Empty platform card */
 .platform-card.is-empty {
   opacity: 0.4;
-  pointer-events: none;
+  pointer-events: auto;
+}
+
+.platform-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.card-dismiss {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(15, 23, 42, 0.06);
+  font-size: 16px;
+  line-height: 1;
+  color: rgba(15, 23, 42, 0.6);
+  cursor: pointer;
+}
+
+.dark .card-dismiss {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.platform-card-content {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.platform-card-image-wrap {
+  width: 160px;
+  height: 100px;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.dark .platform-card-image-wrap {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.platform-card-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.platform-card-body {
+  min-width: 0;
 }
 
 /* ── Best match floating badge ─────────────────────────────── */
@@ -768,29 +857,12 @@ input {
 }
 
 /* ── Product image inside card ─────────────────────────────── */
-.platform-card-image-wrap {
-  width: 100%;
-  height: 90px;
-  border-radius: 0.75rem;
-  overflow: hidden;
-  background: rgba(15, 23, 42, 0.04);
-  flex-shrink: 0;
-}
-.dark .platform-card-image-wrap {
-  background: rgba(255, 255, 255, 0.04);
-}
-.platform-card-image {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
 /* ── Empty state inside card ───────────────────────────────── */
 .empty-platform-state {
-  flex: 1;
-  min-height: 90px;
+  min-height: 120px;
   display: grid;
   place-items: center;
+  text-align: center;
 }
 
 /* ── Upcoming integrations footer row ──────────────────────── */
@@ -889,4 +961,53 @@ input {
   .dashboard-hero {
     border-radius: 15px;
   }
+}
+
+.replace-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.replace-link input {
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.15);
+  padding: 0 12px;
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.dark .replace-link input {
+  border-color: rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.05);
+  color: white;
+}
+
+.replace-link button {
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid rgba(6, 182, 212, 0.4);
+  background: rgba(6, 182, 212, 0.12);
+  color: #0891b2;
+  font-weight: 700;
+  padding: 0 14px;
+}
+
+.inline-progress-ring {
+  --progress: 0%;
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  border-radius: 999px;
+  background: conic-gradient(#67e8f9 var(--progress), rgba(15, 23, 42, 0.12) 0);
+  font-size: 10px;
+  font-weight: 700;
+  color: #0891b2;
+}
+
+.dark .inline-progress-ring {
+  background: conic-gradient(#67e8f9 var(--progress), rgba(255, 255, 255, 0.12) 0);
+  color: #67e8f9;
 }

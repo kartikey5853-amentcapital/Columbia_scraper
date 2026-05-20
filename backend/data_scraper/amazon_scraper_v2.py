@@ -191,7 +191,7 @@ async def full_scroll(page):
 # EXTRACT TILES FROM CURRENT PAGE
 # ─────────────────────────────────────────
 
-async def extract_tiles(page, label: str, seen_asins: set) -> list:
+async def extract_tiles(page, label: str, seen_asins: set, seen_lock: asyncio.Lock) -> list:
     tiles = await page.query_selector_all(
         "div[data-asin][data-component-type='s-search-result']"
     )
@@ -199,8 +199,12 @@ async def extract_tiles(page, label: str, seen_asins: set) -> list:
     products = []
     for tile in tiles:
         asin = await tile.get_attribute("data-asin")
-        if not asin or asin in seen_asins:
+        if not asin:
             continue
+        async with seen_lock:
+            if asin in seen_asins:
+                continue
+            seen_asins.add(asin)
 
         # ── Name ──
         name = None
@@ -232,7 +236,6 @@ async def extract_tiles(page, label: str, seen_asins: set) -> list:
                 await img_el.get_attribute("data-src")
             )
 
-        seen_asins.add(asin)
         products.append({
             "asin":       asin,
             "name":       name,
@@ -249,8 +252,17 @@ async def extract_tiles(page, label: str, seen_asins: set) -> list:
 # SCRAPE ONE QUERY — pages through all 7 pages
 # ─────────────────────────────────────────
 
-async def scrape_query(browser, keyword: str, dept_param: str, label: str,
-                       all_products: dict, seen_asins: set, save_state: dict) -> int:
+async def scrape_query(
+    browser,
+    keyword: str,
+    dept_param: str,
+    label: str,
+    all_products: dict,
+    seen_asins: set,
+    save_state: dict,
+    seen_lock: asyncio.Lock,
+    save_lock: asyncio.Lock,
+) -> int:
     new_count   = 0
     empty_pages = 0   # consecutive pages with 0 new products
 
@@ -289,23 +301,24 @@ async def scrape_query(browser, keyword: str, dept_param: str, label: str,
                     await page.wait_for_timeout(random.randint(800, 1500))
                     await full_scroll(page)
 
-                    new_products = await extract_tiles(page, label, seen_asins)
+                    new_products = await extract_tiles(page, label, seen_asins, seen_lock)
 
                     if not new_products:
                         empty_pages += 1
                         log.info(f"  [{label}] Page {pg} - 0 new products (empty streak: {empty_pages}/{MAX_EMPTY_PAGES})")
                     else:
                         empty_pages = 0   # reset streak on success
-                        for p in new_products:
-                            all_products[p["asin"]] = p
-                        new_count += len(new_products)
-                        save_state["pending"] += len(new_products)
-                        save_state["pending"] = save_products(
-                            all_products,
-                            save_state["pending"],
-                            save_state["checkpoint"],
-                        )
-                        log.info(f"  [{label}] Page {pg} - +{len(new_products)} new  |  {len(all_products)} total unique")
+                        async with save_lock:
+                            for p in new_products:
+                                all_products[p["asin"]] = p
+                            new_count += len(new_products)
+                            save_state["pending"] += len(new_products)
+                            save_state["pending"] = save_products(
+                                all_products,
+                                save_state["pending"],
+                                save_state["checkpoint"],
+                            )
+                            log.info(f"  [{label}] Page {pg} - +{len(new_products)} new  |  {len(all_products)} total unique")
 
                     page_success = True
                     break
@@ -342,6 +355,8 @@ async def scrape_query(browser, keyword: str, dept_param: str, label: str,
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Scrape Columbia products from Amazon.")
     parser.add_argument("--headless", action="store_true", help="Run browser invisibly")
+    parser.add_argument("--concurrency", type=int, default=1,
+                        help="Number of queries to run in parallel")
     parser.add_argument("--checkpoint", type=int, default=CHECKPOINT_SIZE,
                         help="Save JSON after N new products")
     parser.add_argument("--no-indexer", action="store_true",
@@ -355,6 +370,8 @@ async def main():
     all_products = load_existing()
     seen_asins   = set(all_products.keys())
     save_state   = {"pending": 0, "checkpoint": args.checkpoint}
+    seen_lock    = asyncio.Lock()
+    save_lock    = asyncio.Lock()
 
     indexer_proc = None
     if not args.no_indexer:
@@ -377,21 +394,30 @@ async def main():
             args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
 
-        for i, (keyword, dept_param, label) in enumerate(SEARCH_QUERIES, 1):
-            log.info(f"\n{'='*62}")
-            log.info(f"  Query {i}/{total_queries}: {label}")
-            log.info(f"  Unique products so far: {len(all_products)}")
-            log.info(f"{'='*62}")
+        semaphore = asyncio.Semaphore(max(1, args.concurrency))
 
-            new = await scrape_query(
-                browser, keyword, dept_param, label,
-                all_products, seen_asins, save_state
-            )
+        async def run_query(index, query):
+            keyword, dept_param, label = query
+            async with semaphore:
+                log.info(f"\n{'='*62}")
+                log.info(f"  Query {index}/{total_queries}: {label}")
+                log.info(f"  Unique products so far: {len(all_products)}")
+                log.info(f"{'='*62}")
 
-            log.info(f"  OK '{label}' done - {new} new products")
+                new = await scrape_query(
+                    browser, keyword, dept_param, label,
+                    all_products, seen_asins, save_state,
+                    seen_lock, save_lock
+                )
 
-            # delay between queries
-            await asyncio.sleep(random.uniform(2.0, 5.0))
+                log.info(f"  OK '{label}' done - {new} new products")
+                await asyncio.sleep(random.uniform(2.0, 5.0))
+
+        tasks = [
+            asyncio.create_task(run_query(i, query))
+            for i, query in enumerate(SEARCH_QUERIES, 1)
+        ]
+        await asyncio.gather(*tasks)
 
         await browser.close()
 
